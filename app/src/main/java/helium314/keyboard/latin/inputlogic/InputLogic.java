@@ -133,6 +133,26 @@ public final class InputLogic {
     private long mCursorMoveExpectedUntil = 0L;
 
     /**
+     * A request for suggestions that is computed off the main thread, see
+     * {@link #performUpdateSuggestionStripAsync(SettingsValues, InputStyle)}.
+     */
+    public static final class AsyncSuggestionRequest {
+        final String mTypedWord;
+        final InputStyle mInputStyle;
+        final AsyncResultHolder<SuggestedWords> mHolder = new AsyncResultHolder<>("Suggest");
+
+        AsyncSuggestionRequest(final String typedWord, final InputStyle inputStyle) {
+            mTypedWord = typedWord;
+            mInputStyle = inputStyle;
+        }
+    }
+
+    // The request for suggestions that is currently computed off the main thread and not shown yet,
+    // or null if there is none. Results of any other request are outdated and must be dropped.
+    // Must only be accessed on the main thread.
+    @Nullable private AsyncSuggestionRequest mPendingSuggestionRequest;
+
+    /**
      * Create a new instance of the input logic.
      * @param latinIME the instance of the parent LatinIME. We should remove this when we can.
      * @param suggestionStripViewAccessor an object to access the suggestion strip view.
@@ -179,6 +199,7 @@ public final class InputLogic {
         mConnection.tryFixIncorrectCursorPosition();
         cancelDoubleSpacePeriodCountdown();
         mInputLogicHandler.reset();
+        mPendingSuggestionRequest = null;
         mConnection.requestCursorUpdates(true, true);
         setInlineEmojiSearchAction(false);
     }
@@ -220,6 +241,7 @@ public final class InputLogic {
         }
         resetComposingState(true);
         mInputLogicHandler.reset();
+        mPendingSuggestionRequest = null;
         mSpaceState = SpaceState.NONE;
     }
 
@@ -234,6 +256,7 @@ public final class InputLogic {
      * @return the complete transaction object
      */
     public InputTransaction onTextInput(SettingsValues settingsValues, Event event, CapsMode keyboardCapsMode, LatinIME.UIHandler handler) {
+        showOrPostponePendingSuggestionUpdate(settingsValues, handler);
         String rawText = event.getTextToCommit().toString();
         InputTransaction inputTransaction = new InputTransaction(settingsValues, event,
                 SystemClock.uptimeMillis(), mSpaceState,
@@ -283,6 +306,8 @@ public final class InputLogic {
     // interface
     public InputTransaction onPickSuggestionManually(SettingsValues settingsValues, SuggestedWordInfo suggestionInfo,
             CapsMode keyboardCapsMode, LatinIME.UIHandler handler) {
+        // The user picked from the suggestions that are shown, so newer ones are not relevant any more.
+        cancelPendingSuggestionUpdate();
         if (isInlineEmojiSearchAction()) {
             deleteTextReplacedByEmoji();
         }
@@ -396,6 +421,8 @@ public final class InputLogic {
             // note that arrow keys are not considered, because for them isBelatedExpectedUpdate returns false
             return expectCursorMove;
         }
+        // The cursor moved, so suggestions that are still being computed are for outdated text.
+        cancelPendingSuggestionUpdate();
 
         // if all text is gone, we treat it like onStartInput
         if (GestureDataGatheringKt.useBackgroundGathering && newSelStart == 0 && newSelEnd == 0 && !mConnection.hasTextAfterCursor())
@@ -477,6 +504,7 @@ public final class InputLogic {
      */
     public InputTransaction onCodeInput(SettingsValues settingsValues, @NonNull Event event,
             CapsMode keyboardCapsMode, LatinIME.UIHandler handler) {
+        showOrPostponePendingSuggestionUpdate(settingsValues, handler);
         mJustRevertedACommit = false;
 
         if (GestureDataGatheringKt.useBackgroundGathering && mConnection.hasSelection())
@@ -527,6 +555,7 @@ public final class InputLogic {
     }
 
     public void onStartBatchInput(SettingsValues settingsValues, KeyboardSwitcher keyboardSwitcher, LatinIME.UIHandler handler) {
+        showOrPostponePendingSuggestionUpdate(settingsValues, handler);
         mInputLogicHandler.onStartBatchInput();
         handler.showGesturePreviewAndSetSuggestions(SuggestedWords.getEmptyBatchInstance(), false);
         handler.cancelUpdateSuggestionStrip();
@@ -624,6 +653,8 @@ public final class InputLogic {
     // TODO: on the long term, this method should become private, but it will be difficult.
     // Especially, how do we deal with InputMethodService.onDisplayCompletions?
     public void setSuggestedWords(final SuggestedWords suggestedWords) {
+        // Whatever is still being computed was requested before these suggestions, and must not replace them.
+        mPendingSuggestionRequest = null;
         if (!suggestedWords.isEmpty()) {
             final SuggestedWordInfo suggestedWordInfo;
             if (suggestedWords.getWillAutoCorrect()) {
@@ -1434,7 +1465,7 @@ public final class InputLogic {
         if (!mConnection.hasSelection()
                 && settingsValues.needsToLookupSuggestions()
                 && settingsValues.mSpacingAndPunctuations.mCurrentLanguageHasSpacesOrWordIterator) {
-            TextAtCursor text = mConnection.getTextAtCursor();
+            TextAtCursor text = mConnection.getTextAtCursorWithoutStyles(); // only the text is necessary
             if (text != null) {
                 return text.getWordAtCursor(settingsValues.mSpacingAndPunctuations).getWord().toString();
             }
@@ -1703,6 +1734,8 @@ public final class InputLogic {
     }
 
     public void performUpdateSuggestionStripSync(SettingsValues settingsValues, InputStyle inputStyle) {
+        // We'll compute now, so there is no point in showing the results of a previous request.
+        mPendingSuggestionRequest = null;
         long startTimeMillis = 0;
         if (DebugFlags.DEBUG_ENABLED) {
             startTimeMillis = SystemClock.elapsedRealtime();
@@ -1725,7 +1758,9 @@ public final class InputLogic {
         }
 
         AsyncResultHolder<SuggestedWords> holder = new AsyncResultHolder<>("Suggest");
-        TextAtCursor textAtCursor = mConnection.getTextAtCursor(); // get it now, because in callback we time out (thread issue with InputConnection?)
+        // Get it now, because in callback we time out (thread issue with InputConnection?).
+        // Only the text is necessary, so we can usually avoid asking the editor (which may take a while to answer).
+        TextAtCursor textAtCursor = mConnection.getTextAtCursorWithoutStyles();
         String typedWordString = mWordComposer.getTypedWord(); // get it now, because in edge cases it might have changed by the time we execute the callback
         mInputLogicHandler.getSuggestedWords(() -> getSuggestedWords(
             inputStyle, textAtCursor, SuggestedWords.NOT_A_SEQUENCE_NUMBER,
@@ -1748,19 +1783,140 @@ public final class InputLogic {
         final SuggestedWords suggestedWords = holder.get(null,
                 Constants.GET_SUGGESTED_WORDS_TIMEOUT);
         if (suggestedWords != null) {
-            // Prefer clipboard suggestions (if available and setting is enabled) over beginning of sentence predictions.
-            if (!(suggestedWords.getInputStyle() == InputStyle.BEGINNING_OF_SENTENCE_PREDICTION
-                    && mLatinIME.tryShowClipboardSuggestion())) {
-                mSuggestionStripViewAccessor.setSuggestions(suggestedWords);
-            }
-            if (!suggestedWords.isEmpty() && settingsValues.mSuggestionsEnabled && isInlineEmojiSearchAction()) {
-                mSuggestionStripViewAccessor.showSuggestionStrip();
-            }
+            showSuggestionsFromUpdate(settingsValues, suggestedWords);
         }
         if (DebugFlags.DEBUG_ENABLED) {
             long runTimeMillis = SystemClock.elapsedRealtime() - startTimeMillis;
             Log.d(TAG, "performUpdateSuggestionStripSync() : " + runTimeMillis + " ms to finish");
         }
+    }
+
+    private void showSuggestionsFromUpdate(SettingsValues settingsValues, SuggestedWords suggestedWords) {
+        // Prefer clipboard suggestions (if available and setting is enabled) over beginning of sentence predictions.
+        if (!(suggestedWords.getInputStyle() == InputStyle.BEGINNING_OF_SENTENCE_PREDICTION
+                && mLatinIME.tryShowClipboardSuggestion())) {
+            mSuggestionStripViewAccessor.setSuggestions(suggestedWords);
+        }
+        if (!suggestedWords.isEmpty() && settingsValues.mSuggestionsEnabled && isInlineEmojiSearchAction()) {
+            mSuggestionStripViewAccessor.showSuggestionStrip();
+        }
+    }
+
+    /**
+     * Same as {@link #performUpdateSuggestionStripSync(SettingsValues, InputStyle)}, but does not
+     * block the main thread while suggestions are computed. Instead, the suggestions are shown
+     * when they are ready, unless they are outdated by then.
+     * <p>
+     * Everything that depends on the current state is read here on the main thread, so the
+     * background thread only does the (possibly slow) dictionary lookup.
+     * Whoever relies on up-to-date suggestions, notably for auto-correction, needs to call
+     * {@link #finishPendingSuggestionUpdate(SettingsValues, long)} first.
+     */
+    public void performUpdateSuggestionStripAsync(SettingsValues settingsValues, InputStyle inputStyle) {
+        mPendingSuggestionRequest = null;
+        final Keyboard keyboard = KeyboardSwitcher.getInstance().getKeyboard();
+        if (!settingsValues.needsToLookupSuggestions()
+                || (!mWordComposer.isComposingWord() && !settingsValues.mBigramPredictionEnabled)
+                || keyboard == null
+                || isInlineEmojiSearchAction()) {
+            // Either there is nothing to compute, or it's a rare case not worth implementing twice.
+            performUpdateSuggestionStripSync(settingsValues, inputStyle);
+            return;
+        }
+
+        final TextAtCursor textAtCursor = mConnection.getTextAtCursorWithoutStyles();
+        mWordComposer.adviseCapitalizedModeBeforeFetchingSuggestions(
+                getActualCapsMode(settingsValues, KeyboardSwitcher.getInstance().getKeyboardCapsMode()));
+        final WordComposer wordComposer = mWordComposer.copyWithInputPointers();
+        final NgramContext ngramContext = getNgramContextFromNthPreviousWordForSuggestion(
+                settingsValues.mSpacingAndPunctuations, mWordComposer.isComposingWord() ? 2 : 1);
+        final Suggest suggest = mSuggest;
+        final AsyncSuggestionRequest request = new AsyncSuggestionRequest(mWordComposer.getTypedWord(), inputStyle);
+        mPendingSuggestionRequest = request;
+        mInputLogicHandler.getSuggestedWords(() -> {
+            SuggestedWords suggestedWords;
+            try {
+                suggestedWords = suggest.getSuggestedWords(wordComposer, textAtCursor, ngramContext,
+                        keyboard, settingsValues.mSettingsValuesForSuggestion, settingsValues.mAutoCorrectEnabled,
+                        inputStyle, SuggestedWords.NOT_A_SEQUENCE_NUMBER);
+            } catch (Exception e) {
+                // better go without suggestions than have the keyboard crash
+                Log.e(TAG, "Error fetching suggested words, using empty words instead", e);
+                suggestedWords = SuggestedWords.getEmptyInstance();
+                KeyboardSwitcher.getInstance().showToast("Error getting suggestions", true);
+            }
+            request.mHolder.set(suggestedWords);
+            mLatinIME.mHandler.postAsyncSuggestionsReady(request);
+        });
+    }
+
+    /** Called on the main thread when the suggestions for the {@code request} have been computed. */
+    public void onAsyncSuggestionsReady(AsyncSuggestionRequest request, SettingsValues settingsValues) {
+        if (request != mPendingSuggestionRequest) {
+            return; // outdated, or already shown
+        }
+        finishPendingSuggestionUpdate(settingsValues, 0);
+    }
+
+    /**
+     * To be called before handling new input. Input handling relies on a consistent state: either
+     * the suggestions are up to date, or an update of the suggestion strip is pending in the handler.
+     * So if suggestions are currently computed off the main thread, we show them if they are ready.
+     * Otherwise we don't wait, but go back to the state before the computation was started, with
+     * the update pending in the handler. Then it's done later, or synchronously if really necessary
+     * (see {@link #commitCurrentAutoCorrection(SettingsValues, String, LatinIME.UIHandler)}).
+     */
+    private void showOrPostponePendingSuggestionUpdate(SettingsValues settingsValues, LatinIME.UIHandler handler) {
+        final AsyncSuggestionRequest request = mPendingSuggestionRequest;
+        if (request == null) {
+            return;
+        }
+        if (!finishPendingSuggestionUpdate(settingsValues, 0)) {
+            handler.postUpdateSuggestionStrip(request.mInputStyle);
+        }
+    }
+
+    /**
+     * If suggestions are currently computed off the main thread, wait for them for up to
+     * {@code timeout} ms and show them. If this returns true, suggestions and auto-correction
+     * are in the same state as if the last update of the suggestion strip had been done synchronously.
+     * In any case there is no pending request after this.
+     * @return whether there was no request, or the request was finished in time
+     */
+    private boolean finishPendingSuggestionUpdate(SettingsValues settingsValues, long timeout) {
+        final AsyncSuggestionRequest request = mPendingSuggestionRequest;
+        if (request == null) {
+            return true;
+        }
+        // This line may cause the current thread to wait.
+        final SuggestedWords suggestedWords = request.mHolder.get(null, timeout);
+        mPendingSuggestionRequest = null;
+        if (suggestedWords == null) {
+            return false;
+        }
+        final String typedWordString = request.mTypedWord;
+        if (!typedWordString.equals(mWordComposer.getTypedWord())) {
+            // the word changed without anyone telling us (should not happen)
+            return false;
+        }
+        // Show new suggestions if we have at least one. Otherwise keep the old
+        // suggestions with the new typed word. Exception: if the length of the
+        // typed word is <= 1 (after a deletion typically) we clear old suggestions.
+        if (suggestedWords.size() > 1 || typedWordString.length() <= 1) {
+            showSuggestionsFromUpdate(settingsValues, suggestedWords);
+        } else {
+            final SuggestedWordInfo typedWordInfo = new SuggestedWordInfo(
+                typedWordString, "", SuggestedWordInfo.MAX_SCORE, SuggestedWordInfo.KIND_TYPED,
+                Dictionary.DICTIONARY_USER_TYPED, SuggestedWordInfo.NOT_AN_INDEX, SuggestedWordInfo.NOT_A_CONFIDENCE, null
+            );
+            showSuggestionsFromUpdate(settingsValues, retrieveOlderSuggestions(typedWordInfo, mSuggestedWords));
+        }
+        return true;
+    }
+
+    /** Makes sure that suggestions that are currently computed off the main thread will not be shown. */
+    public void cancelPendingSuggestionUpdate() {
+        mPendingSuggestionRequest = null;
     }
 
     /**
@@ -1770,6 +1926,8 @@ public final class InputLogic {
      * @param settingsValues the current values of the settings.
      */
     public void restartSuggestionsOnWordTouchedByCursor(SettingsValues settingsValues) {
+        // We'll set new suggestions, so the ones that are still computed must not replace them.
+        cancelPendingSuggestionUpdate();
         // HACK: We may want to special-case some apps that exhibit bad behavior in case of
         // recorrection. This is a temporary, stopgap measure that will be removed later.
         // TODO: remove this.
@@ -2329,7 +2487,8 @@ public final class InputLogic {
      */
     private void commitCurrentAutoCorrection(SettingsValues settingsValues, String separator, LatinIME.UIHandler handler) {
         // Complete any pending suggestions query first
-        if (handler.hasPendingUpdateSuggestions()) {
+        if (!finishPendingSuggestionUpdate(settingsValues, Constants.GET_SUGGESTED_WORDS_TIMEOUT)
+                || handler.hasPendingUpdateSuggestions()) {
             handler.cancelUpdateSuggestionStrip();
             // To know the input style here, we should retrieve the in-flight "update suggestions"
             // message and read its arg1 member here. However, the Handler class does not let

@@ -126,6 +126,25 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      */
     private final SpannableStringBuilder mTempObjectForCommitText = new SpannableStringBuilder();
 
+    /**
+     * The text right after the cursor as last read from the editor, or null if it's unknown or
+     * might be outdated. Typing does not change the text after the cursor, so remembering it avoids
+     * a blocking round trip to the app for every word, or even every key press.
+     * Only used on the main thread.
+     */
+    @Nullable private String mTextAfterCursorCache;
+    /**
+     * The number of chars requested when {@link #mTextAfterCursorCache} was read. If the cache is
+     * shorter, it contains all the text after the cursor.
+     */
+    private int mTextAfterCursorCacheRequestedLength;
+    /**
+     * Whether the composing region in the editor may extend past the cursor. In this case setting
+     * or committing the composing text also replaces text after the cursor. We don't know better
+     * after cursor moves or when resuming suggestions on an existing word.
+     */
+    private boolean mComposingRegionMayExtendPastCursor = true;
+
     private final InputMethodService mParent;
     private InputConnection mIC;
     private int mNestLevel;
@@ -156,6 +175,25 @@ public final class RichInputConnection implements PrivateCommandPerformer {
 
     public void onStartInput() {
         mLastSlowInputConnectionTime = -SLOW_INPUTCONNECTION_PERSIST_MS;
+        invalidateTextAfterCursorCache();
+        mComposingRegionMayExtendPastCursor = true;
+    }
+
+    /** Must be called whenever the text after the cursor might have changed. */
+    private void invalidateTextAfterCursorCache() {
+        mTextAfterCursorCache = null;
+    }
+
+    /**
+     * To be called when the composing text in the editor is replaced, either by new composing text
+     * or by committed text. In both cases the cursor ends up at the end of the new text.
+     */
+    private void onComposingTextReplaced() {
+        if (mComposingRegionMayExtendPastCursor) {
+            // the replaced composing region might have contained text after the cursor
+            invalidateTextAfterCursorCache();
+            mComposingRegionMayExtendPastCursor = false;
+        }
     }
 
     private void checkConsistencyForDebug() {
@@ -249,6 +287,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         }
         if (isConnected() && shouldFinishComposition) {
             mIC.finishComposingText();
+            mComposingRegionMayExtendPastCursor = false;
         }
         return true;
     }
@@ -264,6 +303,9 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         // be necessary when reloading text. Only when called by setSelection, mComposingText isn't
         // always empty, but looks like things still work normally
         mComposingText.setLength(0);
+        // we only come here when the cursor moved, or when we are not sure about the editor contents
+        invalidateTextAfterCursorCache();
+        mComposingRegionMayExtendPastCursor = true;
         mIC = mParent.getCurrentInputConnection();
         // Call upon the inputconnection directly since our own method is using the cache, and
         // we want to refresh it.
@@ -285,6 +327,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
     }
 
     private void reloadCursorPosition() {
+        invalidateTextAfterCursorCache();
         if (!isConnected()) return;
         final ExtractedText et = mIC.getExtractedText(new ExtractedTextRequest(), 0);
         if (et == null) return;
@@ -308,6 +351,8 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         // it works, but it's wrong and should be fixed.
         mCommittedTextBeforeComposingText.append(mComposingText);
         mComposingText.setLength(0);
+        invalidateTextAfterCursorCache();
+        mComposingRegionMayExtendPastCursor = false;
         if (isConnected()) {
             mIC.finishComposingText();
         }
@@ -351,6 +396,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
             lengthAfter = startIndex;
         }
         beginBatchEdit(); // batch to avoid getting unwanted selection updates
+        invalidateTextAfterCursorCache();
         mIC.deleteSurroundingText(lengthBefore, lengthAfter);
         commitText(textToCommit, newCursorPosition);
         endBatchEdit();
@@ -374,6 +420,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         mExpectedSelStart += text.length() - mComposingText.length();
         mExpectedSelEnd = mExpectedSelStart;
         mComposingText.setLength(0);
+        onComposingTextReplaced();
         if (isConnected()) {
             mTempObjectForCommitText.clear();
             mTempObjectForCommitText.append(text);
@@ -490,18 +537,23 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         // test for this explicitly)
         if (INVALID_CURSOR_POSITION != mExpectedSelStart
                 && (cachedLength >= n || cachedLength >= mExpectedSelStart)) {
-            final StringBuilder s = new StringBuilder(mCommittedTextBeforeComposingText.toString());
-            // We call #toString() here to create a temporary object.
+            // We call #toString() here to create temporary objects.
             // In some situations, this method is called on a worker thread, and it's possible
             // the main thread touches the contents of mComposingText while this worker thread
             // is suspended, because mComposingText is a StringBuilder. This may lead to crashes,
             // so we call #toString() on it. That will result in the return value being strictly
             // speaking wrong, but since this is used for basing bigram probability off, and
             // it's only going to matter for one getSuggestions call, it's fine in the practice.
-            s.append(mComposingText.toString());
-            if (s.length() > n) {
-                s.delete(0, s.length() - n);
+            final String composing = mComposingText.toString();
+            if (composing.length() >= n) {
+                return new StringBuilder(composing.substring(composing.length() - n));
             }
+            final String committed = mCommittedTextBeforeComposingText.toString();
+            // only copy the requested part of the (possibly much longer) cached text
+            final int committedStart = Math.max(0, committed.length() - (n - composing.length()));
+            final StringBuilder s = new StringBuilder(committed.length() - committedStart + composing.length());
+            s.append(committed, committedStart, committed.length());
+            s.append(composing);
             return s;
         }
         return getTextBeforeCursorAndDetectLaggyConnection(
@@ -590,6 +642,34 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         return result;
     }
 
+    /**
+     * Same as {@link #getTextAfterCursor(int, int)} without flags, but avoids asking the editor if
+     * the text after the cursor is known from a previous call and can't have changed since.
+     * Must only be called on the main thread.
+     */
+    @Nullable private CharSequence getTextAfterCursorCached(final int n) {
+        final boolean mayUseCache = !mComposingRegionMayExtendPastCursor && !hasSelection() && isCursorPositionKnown();
+        final String cached = mTextAfterCursorCache;
+        if (mayUseCache && cached != null) {
+            if (cached.length() >= n)
+                return cached.substring(0, n);
+            if (cached.length() < mTextAfterCursorCacheRequestedLength)
+                return cached; // that's all there is after the cursor
+        }
+        final int requestLength = Math.max(n, NUM_CHARS_TO_GET_AFTER_CURSOR);
+        final CharSequence after = getTextAfterCursor(requestLength, 0);
+        if (after == null) {
+            invalidateTextAfterCursorCache();
+            return null;
+        }
+        final String afterString = after.toString();
+        if (mayUseCache) {
+            mTextAfterCursorCache = afterString;
+            mTextAfterCursorCacheRequestedLength = requestLength;
+        }
+        return afterString.length() > n ? afterString.substring(0, n) : afterString;
+    }
+
     private void detectLaggyConnection(final int operation, final long timeout, final long startTime) {
         final long duration = SystemClock.uptimeMillis() - startTime;
         if (duration >= timeout) {
@@ -637,6 +717,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
     }
 
     public void performEditorAction(final int actionId) {
+        invalidateTextAfterCursorCache();
         mIC = mParent.getCurrentInputConnection();
         if (isConnected()) {
             mIC.performEditorAction(actionId);
@@ -645,6 +726,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
 
     public void sendKeyEvent(final KeyEvent keyEvent) {
         if (DEBUG_BATCH_NESTING) checkBatchEdit();
+        invalidateTextAfterCursorCache(); // could be anything, e.g. forward delete
         if (DebugFlags.DEBUG_ENABLED) // no details, might be too sensitive
             Log.d(TAG, "key event with action "+keyEvent.getAction()+", is control: "+Character.isISOControl(keyEvent.getUnicodeChar()));
         if (keyEvent.getAction() == KeyEvent.ACTION_DOWN) {
@@ -721,6 +803,9 @@ public final class RichInputConnection implements PrivateCommandPerformer {
             mCommittedTextBeforeComposingText.append(
                     textBeforeCursor.subSequence(0, indexOfStartOfComposingText));
         }
+        // the region is set on existing text, and may well contain text after the cursor
+        invalidateTextAfterCursorCache();
+        mComposingRegionMayExtendPastCursor = true;
         if (isConnected()) {
             mIC.setComposingRegion(start, end);
         }
@@ -735,6 +820,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         mExpectedSelEnd = mExpectedSelStart;
         mComposingText.setLength(0);
         mComposingText.append(text);
+        onComposingTextReplaced();
         // TODO: support values of newCursorPosition != 1. At this time, this is never called with
         //  newCursorPosition != 1.
         if (isConnected()) {
@@ -773,6 +859,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug();
         if (DebugFlags.DEBUG_ENABLED)
             Log.d(TAG, "setting selection from "+start+" to "+end);
+        invalidateTextAfterCursorCache();
 
         if (start < 0 || end < 0) {
             return false;
@@ -794,6 +881,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
     }
 
     public void selectAll() {
+        invalidateTextAfterCursorCache();
         if (!isConnected()) return;
         if (mExpectedSelStart != mExpectedSelEnd && mExpectedSelStart == 0 && !hasTextAfterCursor()) { // all text already selected
             mIC.setSelection(mExpectedSelEnd, mExpectedSelEnd);
@@ -801,6 +889,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
     }
 
     public void selectWord(SpacingAndPunctuations spacingAndPunctuations) {
+        invalidateTextAfterCursorCache();
         if (!isConnected()) return;
         if (mExpectedSelStart != mExpectedSelEnd) { // already something selected
             mIC.setSelection(mExpectedSelEnd, mExpectedSelEnd);
@@ -858,6 +947,9 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         mExpectedSelStart += text.length() - mComposingText.length();
         mExpectedSelEnd = mExpectedSelStart;
         mComposingText.setLength(0);
+        // the app decides what happens with the completion, so we can't know what's after the cursor
+        invalidateTextAfterCursorCache();
+        mComposingRegionMayExtendPastCursor = true;
         if (isConnected()) {
             mIC.commitCompletion(completionInfo);
         }
@@ -911,7 +1003,34 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         if (before == null || after == null) {
             return null;
         }
+        if (!mComposingRegionMayExtendPastCursor && !hasSelection() && isCursorPositionKnown()) {
+            // we just got the current text from the editor, so remember it
+            mTextAfterCursorCache = after.toString();
+            mTextAfterCursorCacheRequestedLength = NUM_CHARS_TO_GET_AFTER_CURSOR;
+        }
         return new TextAtCursor(before, after);
+    }
+
+    /**
+     * Returns the text surrounding the cursor like {@link #getTextAtCursor()}, but without styles
+     * and using cached text where possible. While typing this usually works without asking the
+     * editor at all, which is a blocking call that takes as long as the app needs to answer.
+     * To be used on the main thread, and only where no spans are necessary.
+     */
+    @Nullable public TextAtCursor getTextAtCursorWithoutStyles() {
+        mIC = mParent.getCurrentInputConnection();
+        if (!isConnected()) {
+            return null;
+        }
+        final CharSequence before = getTextBeforeCursor(NUM_CHARS_TO_GET_BEFORE_CURSOR, 0);
+        if (before == null) {
+            return null;
+        }
+        final CharSequence after = getTextAfterCursorCached(NUM_CHARS_TO_GET_AFTER_CURSOR);
+        if (after == null) {
+            return null;
+        }
+        return new TextAtCursor(before.toString(), after);
     }
 
     public boolean isCursorTouchingWord(final SpacingAndPunctuations spacingAndPunctuations,
@@ -929,7 +1048,8 @@ public final class RichInputConnection implements PrivateCommandPerformer {
 
     public boolean isCursorFollowedByWordCharacter(
             final SpacingAndPunctuations spacingAndPunctuations) {
-        final CharSequence after = getTextAfterCursor(1, 0);
+        // ask for 2 chars to avoid cutting a surrogate pair
+        final CharSequence after = getTextAfterCursorCached(2);
         if (TextUtils.isEmpty(after)) {
             return false;
         }
@@ -1132,6 +1252,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      * being initial and thus possibly outdated)
      */
     public void tryFixIncorrectCursorPosition() {
+        invalidateTextAfterCursorCache();
         mIC = mParent.getCurrentInputConnection();
         final CharSequence textBeforeCursor = getTextBeforeCursor(
                 Constants.EDITOR_CONTENTS_CACHE_SIZE, 0);
@@ -1176,6 +1297,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
 
     @Override
     public boolean performPrivateCommand(final String action, final Bundle data) {
+        invalidateTextAfterCursorCache();
         mIC = mParent.getCurrentInputConnection();
         if (!isConnected()) {
             return false;
@@ -1225,6 +1347,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
 
     // doesn't work in many apps that support normal clipboard pasting, possibly just because they don't have mime types in editorInfo
     public void commitContent(InputContentInfoCompat contentInfo, @NonNull EditorInfo editorInfo) {
+        invalidateTextAfterCursorCache();
         mIC = mParent.getCurrentInputConnection();
         if (isConnected())
             InputConnectionCompat.commitContent(mIC, editorInfo, contentInfo, InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION, null);
