@@ -47,6 +47,26 @@ class ClipboardHistoryManager(
     private var clipboardDao: ClipboardDao? = null
     private var tempPrimaryClip = false
 
+    // Reading the primary clip is a blocking call to the system, and the clipboard suggestion is
+    // checked very often while typing (at least after every word). So we remember the clip until
+    // the system tells us that it changed. Only used on the main thread.
+    private var cachedPrimaryClip: ClipData? = null
+    private var isPrimaryClipCached = false
+
+    private val primaryClipForSuggestion: ClipData? get() {
+        if (!isPrimaryClipCached) {
+            cachedPrimaryClip = clipboardManager.primaryClip
+            isPrimaryClipCached = true
+        }
+        return cachedPrimaryClip
+    }
+
+    /** Forget the remembered primary clip, to be safe in case we missed a change. */
+    fun invalidatePrimaryClipCache() {
+        cachedPrimaryClip = null
+        isPrimaryClipCached = false
+    }
+
     fun onCreate() {
         clipboardManager = latinIME.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.addPrimaryClipChangedListener(this)
@@ -60,6 +80,7 @@ class ClipboardHistoryManager(
     }
 
     override fun onPrimaryClipChanged() {
+        invalidatePrimaryClipCache()
         // Make sure we read clipboard content only if history settings is set
         if (latinIME.mSettings.current.mClipboardHistoryEnabled) {
             fetchPrimaryClip()
@@ -145,6 +166,7 @@ class ClipboardHistoryManager(
     fun clearHistory() {
         clipboardDao?.clearNonPinned()
         ClipboardManagerCompat.clearPrimaryClip(clipboardManager)
+        invalidatePrimaryClipCache()
         removeClipboardSuggestion()
     }
 
@@ -174,7 +196,7 @@ class ClipboardHistoryManager(
     }
 
     private fun isClipSensitive(inputType: Int): Boolean {
-        ClipboardManagerCompat.getClipSensitivity(clipboardManager.primaryClip?.description)?.let { return it }
+        ClipboardManagerCompat.getClipSensitivity(primaryClipForSuggestion?.description)?.let { return it }
         return InputTypeUtils.isPasswordInputType(inputType)
     }
 
@@ -187,7 +209,7 @@ class ClipboardHistoryManager(
         if (!latinIME.mSettings.current.mSuggestClipboardContent) return null
         if (dontShowCurrentSuggestion) return null
         if (parent == null) return null
-        val clipData = clipboardManager.primaryClip ?: return null
+        val clipData = primaryClipForSuggestion ?: return null
         if (clipData.itemCount == 0) return null
         val clipItem = clipData.getItemAt(0) ?: return null
         val hasText = clipData.description?.hasMimeType("text/*") == true
