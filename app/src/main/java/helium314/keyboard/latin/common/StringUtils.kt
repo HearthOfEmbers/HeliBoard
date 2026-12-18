@@ -152,7 +152,8 @@ fun isEmoji(c: Int): Boolean = mightBeEmoji(c) && isEmoji(newSingleCodePointStri
 
 /** returns whether the text is a single emoji or a single regional indicator */
 fun isEmoji(text: CharSequence): Boolean = text.isSingleOrDoubleRegionalIndicator // not recognized by singleEmojiRegex
-        || (text.toString().isSingleGrapheme && mightBeEmoji(text) && text.matches(singleEmojiRegex))
+        // mightBeEmoji first because it's much faster than the others, and this is called a lot for normal text
+        || (mightBeEmoji(text) && text.toString().isSingleGrapheme && text.matches(singleEmojiRegex))
 
 private inline val CharSequence.isSingleOrDoubleRegionalIndicator get() =
     (length == 2 && Character.codePointAt(this, 0).isRegionalIndicator)
