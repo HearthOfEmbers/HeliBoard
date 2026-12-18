@@ -59,8 +59,10 @@ class RichInputMethodManager private constructor() {
     fun getEnabledInputMethodSubtypes(imi: InputMethodInfo, allowsImplicitlySelectedSubtypes: Boolean) =
         inputMethodInfoCache.getEnabledInputMethodSubtypeList(imi, allowsImplicitlySelectedSubtypes)
 
+    // uses the cached list of enabled IMEs, because this is called on every keyboard switch (e.g. when
+    // auto-shift changes while typing), and asking the system is a blocking binder call on the main thread
     fun hasMultipleEnabledIMEsOrSubtypes(shouldIncludeAuxiliarySubtypes: Boolean) =
-        hasMultipleEnabledSubtypes(shouldIncludeAuxiliarySubtypes, imm.enabledInputMethodList)
+        hasMultipleEnabledSubtypes(shouldIncludeAuxiliarySubtypes, inputMethodInfoCache.enabledInputMethodList)
 
     fun hasMultipleEnabledSubtypesInThisIme(shouldIncludeAuxiliarySubtypes: Boolean) =
         SubtypeSettings.getEnabledSubtypes(shouldIncludeAuxiliarySubtypes).size > 1
@@ -247,7 +249,7 @@ class RichInputMethodManager private constructor() {
         fun canSwitchLanguage(): Boolean {
             if (!isInitialized()) return false
             if (Settings.getValues().mLanguageSwitchKeyToOtherSubtypes && instance.hasMultipleEnabledSubtypesInThisIme(false)) return true
-            if (Settings.getValues().mLanguageSwitchKeyToOtherImes && instance.imm.enabledInputMethodList.size > 1) return true
+            if (Settings.getValues().mLanguageSwitchKeyToOtherImes && instance.inputMethodInfoCache.enabledInputMethodList.size > 1) return true
             return false
         }
     }
@@ -255,6 +257,7 @@ class RichInputMethodManager private constructor() {
 
 private class InputMethodInfoCache(private val imm: InputMethodManager, private val imePackageName: String) {
     private var cachedThisImeInfo: InputMethodInfo? = null
+    private var cachedEnabledInputMethodList: List<InputMethodInfo>? = null
     private val cachedSubtypeListWithImplicitlySelected = HashMap<InputMethodInfo, List<InputMethodSubtype>>()
 
     private val cachedSubtypeListOnlyExplicitlySelected = HashMap<InputMethodInfo, List<InputMethodSubtype>>()
@@ -266,6 +269,19 @@ private class InputMethodInfoCache(private val imm: InputMethodManager, private 
         cachedThisImeInfo?.let { return it }
         throw RuntimeException("Input method id for $imePackageName not found, only found " +
                 imm.inputMethodList.map { it.packageName })
+    }
+
+    /**
+     *  The enabled input methods, as reported by the system when first requested after the last [clear].
+     *  The cache is cleared every time the input view is started, which is early enough to notice
+     *  the user enabling or disabling an input method in system settings.
+     */
+    @get:Synchronized
+    val enabledInputMethodList: List<InputMethodInfo> get() {
+        cachedEnabledInputMethodList?.let { return it }
+        val list = imm.enabledInputMethodList ?: emptyList()
+        cachedEnabledInputMethodList = list
+        return list
     }
 
     @Synchronized
@@ -287,6 +303,7 @@ private class InputMethodInfoCache(private val imm: InputMethodManager, private 
     @Synchronized
     fun clear() {
         cachedThisImeInfo = null
+        cachedEnabledInputMethodList = null
         cachedSubtypeListWithImplicitlySelected.clear()
         cachedSubtypeListOnlyExplicitlySelected.clear()
     }
