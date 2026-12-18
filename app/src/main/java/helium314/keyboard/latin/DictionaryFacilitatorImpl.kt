@@ -47,6 +47,8 @@ import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
 
@@ -81,6 +83,28 @@ class DictionaryFacilitatorImpl : DictionaryFacilitator {
     private val unlearnDuration = 25.seconds
 
     private val scope = CoroutineScope(Dispatchers.Default)
+
+    /*
+     * Learning from typed words involves several dictionary lookups, and each of them may have to wait
+     * for a dictionary that is currently busy (e.g. getting suggestions or being updated).
+     * This must not delay handling of key presses, so it's done on a single background thread,
+     * which keeps the order of learning and unlearning.
+     */
+    private val learningExecutor = Executors.newSingleThreadExecutor { Thread(it, "DictionaryLearning").apply { isDaemon = true } }
+
+    private fun executeLearning(task: () -> Unit) {
+        try {
+            learningExecutor.execute {
+                try {
+                    task()
+                } catch (e: Exception) {
+                    Log.e(TAG, "error when learning from typed word", e)
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            Log.w(TAG, "could not learn from typed word", e)
+        }
+    }
 
     // judging by usage before adding multilingual typing, this should check primary group locale only
     override fun isForLocale(locale: Locale?): Boolean {
@@ -284,15 +308,25 @@ class DictionaryFacilitatorImpl : DictionaryFacilitator {
         suggestion: String, wasAutoCapitalized: Boolean, ngramContext: NgramContext,
         timeStampInSeconds: Long, blockPotentiallyOffensive: Boolean
     ) {
-        val words = suggestion.splitOnWhitespace().dropLastWhile { it.isEmpty() }
-
         if (wasAutoCapitalized && !ngramContext.isBeginningOfSentenceContext)
             return // could be word caps text field, too much danger of adding wrong capitalization
+        val sv = Settings.getValues() // get the values that are valid for the word now
+        val mayAddToPersonalDictionary = sv.mAddToPersonalDictionary // require the opt-in
+            && sv.mAutoCorrectEnabled == sv.mAutoCorrectionEnabledPerUserSettings // don't add if user wants autocorrect but input field does not, see https://github.com/HeliBorg/HeliBoard/issues/427#issuecomment-1905438000
+        executeLearning {
+            addToUserHistoryNow(suggestion, wasAutoCapitalized, ngramContext, timeStampInSeconds,
+                blockPotentiallyOffensive, mayAddToPersonalDictionary)
+        }
+    }
+
+    private fun addToUserHistoryNow(
+        suggestion: String, wasAutoCapitalized: Boolean, ngramContext: NgramContext,
+        timeStampInSeconds: Long, blockPotentiallyOffensive: Boolean, mayAddToPersonalDictionary: Boolean
+    ) {
+        val words = suggestion.splitOnWhitespace().dropLastWhile { it.isEmpty() }
 
         // Add word to user dictionary if it is in no other dictionary except user history dictionary (i.e. typed again).
-        val sv = Settings.getValues()
-        if (sv.mAddToPersonalDictionary // require the opt-in
-            && sv.mAutoCorrectEnabled == sv.mAutoCorrectionEnabledPerUserSettings // don't add if user wants autocorrect but input field does not, see https://github.com/HeliBorg/HeliBoard/issues/427#issuecomment-1905438000
+        if (mayAddToPersonalDictionary
             && dictionaryGroups[0].hasDict(Dictionary.TYPE_USER_HISTORY) // require personalized suggestions
             && !wasAutoCapitalized // we can't be 100% sure about what the user intended to type, so better don't add it
             && words.size == 1 // only single words
@@ -316,7 +350,7 @@ class DictionaryFacilitatorImpl : DictionaryFacilitator {
 
         // increase / decrease confidence (at the end, because we use confidence to determine where to add words)
         if (words.size == 1) // ignore if more than a single word, which only happens with (badly working) spaceAwareGesture
-            adjustConfidences(suggestion, wasAutoCapitalized)
+            adjustConfidencesNow(suggestion, wasAutoCapitalized)
     }
 
     private fun findDictGroupForAddingWord(word: String, wasAutoCapitalized: Boolean, isBeginningOfSentence: Boolean): DictionaryGroup? {
@@ -452,6 +486,12 @@ class DictionaryFacilitatorImpl : DictionaryFacilitator {
     override fun adjustConfidences(word: String, wasAutoCapitalized: Boolean) {
         if (dictionaryGroups.size == 1 || word.contains(Constants.WORD_SEPARATOR))
             return
+        executeLearning { adjustConfidencesNow(word, wasAutoCapitalized) }
+    }
+
+    private fun adjustConfidencesNow(word: String, wasAutoCapitalized: Boolean) {
+        if (dictionaryGroups.size == 1 || word.contains(Constants.WORD_SEPARATOR))
+            return
 
         // if the exact word is in contacts or apps, do nothing because it's in all dict groups
         // increasing all confidences may result in more prominent suggestions for currently unwanted locales
@@ -494,8 +534,10 @@ class DictionaryFacilitatorImpl : DictionaryFacilitator {
 
     override fun unlearnFromUserHistory(word: String, ngramContext: NgramContext,
                     timeStampInSeconds: Long, event: DictionaryFacilitator.UnlearnEvent) {
-        val job = synchronized(wordsWaitingForHistory) { wordsWaitingForHistory.remove(word) } ?: return
-        job.cancel()
+        // same thread as for learning, so we don't miss a word that is about to be added
+        executeLearning {
+            synchronized(wordsWaitingForHistory) { wordsWaitingForHistory.remove(word) }?.cancel()
+        }
     }
 
     // TODO: Revise the way to fusion suggestion results.
@@ -749,7 +791,7 @@ private class DictionaryGroup(
     // typing in. For now, this is simply the number of times a word from this language
     // has been committed in a row, with an exception when typing a single word not contained
     // in this language.
-    var confidence = 1
+    @Volatile var confidence = 1
 
     // allow to go above max confidence, for better determination of currently preferred language
     // when decreasing confidence or getting weight factor, limit to maximum

@@ -183,6 +183,7 @@ public class KeyboardView extends View {
             setBackgroundColor(Color.TRANSPARENT);
         }
 
+        final Keyboard oldKeyboard = mKeyboard;
         mKeyboard = keyboard;
         mKeyScaleForText = (float) Math.sqrt(1 / Settings.getValues().mKeyboardHeightScale);
         int scale = Math.min(2 * keyboard.mMostCommonKeyWidth, keyboard.mMostCommonKeyHeight - keyboard.mVerticalGap);
@@ -190,7 +191,14 @@ public class KeyboardView extends View {
         mKeyDrawParams.updateParams(scaledKeySize, mKeyVisualAttributes);
         mKeyDrawParams.updateParams(scaledKeySize, keyboard.mKeyVisualAttributes);
         invalidateAllKeys();
-        requestLayout();
+        // The size of this view only depends on the size of the keyboard (see onMeasure), so there
+        // is no need for a layout pass through the whole input view when only the keys change,
+        // which happens all the time when typing (e.g. automatic shift at the start of sentences).
+        if (oldKeyboard == null || !hasOnlyKeyboardDependentSize()
+                || oldKeyboard.mOccupiedWidth != keyboard.mOccupiedWidth
+                || oldKeyboard.mOccupiedHeight != keyboard.mOccupiedHeight) {
+            requestLayout();
+        }
         mFontSizeMultiplier = mKeyboard.mId.getElement().isEmojiLayout()
                 // In the case of EmojiKeyFit, the size of emojis is taken care of by the size of the keys
                 ? (Settings.getValues().mEmojiKeyFit ? 1 : Settings.getValues().mFontSizeMultiplierEmoji)
@@ -219,6 +227,15 @@ public class KeyboardView extends View {
 
     protected void updateKeyDrawParams(final int keyHeight) {
         mKeyDrawParams.updateParams(keyHeight, mKeyVisualAttributes);
+    }
+
+    /**
+     * @return whether the measured size of this view is fully determined by the occupied size of
+     * the keyboard and the padding, like in {@link #onMeasure(int, int)} of this class.
+     * Subclasses that measure differently must not return true.
+     */
+    protected boolean hasOnlyKeyboardDependentSize() {
+        return false;
     }
 
     @Override

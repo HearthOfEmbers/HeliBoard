@@ -150,8 +150,9 @@ public class LatinIME extends InputMethodService implements
         private static final int MSG_WAIT_FOR_DICTIONARY_LOAD = 8;
         private static final int MSG_DEALLOCATE_MEMORY = 9;
         private static final int MSG_SWITCH_LANGUAGE_AUTOMATICALLY = 10;
+        private static final int MSG_ASYNC_SUGGESTIONS_READY = 11;
         // Update this when adding new messages
-        private static final int MSG_LAST = MSG_SWITCH_LANGUAGE_AUTOMATICALLY;
+        private static final int MSG_LAST = MSG_ASYNC_SUGGESTIONS_READY;
 
         private static final int ARG1_NOT_GESTURE_INPUT = 0;
         private static final int ARG1_DISMISS_GESTURE_FLOATING_PREVIEW_TEXT = 1;
@@ -187,8 +188,13 @@ public class LatinIME extends InputMethodService implements
             switch (msg.what) {
                 case MSG_UPDATE_SUGGESTION_STRIP:
                     cancelUpdateSuggestionStrip();
-                    latinIme.mInputLogic.performUpdateSuggestionStripSync(
+                    // don't block the main thread until we have suggestions, we'll get MSG_ASYNC_SUGGESTIONS_READY
+                    latinIme.mInputLogic.performUpdateSuggestionStripAsync(
                             latinIme.mSettings.getCurrent(), InputStyle.getEntries().get(msg.arg1));
+                    break;
+                case MSG_ASYNC_SUGGESTIONS_READY:
+                    latinIme.mInputLogic.onAsyncSuggestionsReady(
+                            (InputLogic.AsyncSuggestionRequest) msg.obj, latinIme.mSettings.getCurrent());
                     break;
                 case MSG_UPDATE_SHIFT_STATE:
                     latinIme.mKeyboardSwitcher.updateShiftState(latinIme.getCurrentAutoCapsState(),
@@ -289,6 +295,17 @@ public class LatinIME extends InputMethodService implements
 
         public void cancelUpdateSuggestionStrip() {
             removeMessages(MSG_UPDATE_SUGGESTION_STRIP);
+            // also drop suggestions that are already being computed
+            removeMessages(MSG_ASYNC_SUGGESTIONS_READY);
+            final LatinIME latinIme = getOwnerInstance();
+            if (latinIme != null) {
+                latinIme.mInputLogic.cancelPendingSuggestionUpdate();
+            }
+        }
+
+        // may be called from any thread
+        public void postAsyncSuggestionsReady(final InputLogic.AsyncSuggestionRequest request) {
+            obtainMessage(MSG_ASYNC_SUGGESTIONS_READY, request).sendToTarget();
         }
 
         public void cancelResumeSuggestions() {
@@ -780,6 +797,7 @@ public class LatinIME extends InputMethodService implements
         // also wouldn't be consuming gesture data.
         mGestureConsumer = GestureConsumer.NULL_GESTURE_CONSUMER;
         mRichImm.refreshSubtypeCaches();
+        mClipboardHistoryManager.invalidatePrimaryClipCache();
 
         // If we are starting input in a different text field from before, we'll have to reload
         // settings, so currentSettingsValues can't be final.

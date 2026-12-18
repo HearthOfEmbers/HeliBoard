@@ -17,6 +17,10 @@ import helium314.keyboard.keyboard.internal.keyboard_parser.floris.KeyCode;
 import helium314.keyboard.latin.common.Constants;
 import helium314.keyboard.latin.settings.SettingsValues;
 
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+
 /**
  * This class gathers audio feedback and haptic feedback functions.
  * <p>
@@ -33,6 +37,13 @@ public final class AudioAndHapticFeedbackManager {
 
     private static final AudioAndHapticFeedbackManager sInstance =
             new AudioAndHapticFeedbackManager();
+
+    // single thread, so vibrations are started in the order of the key presses
+    private static final ExecutorService sVibrationExecutor = Executors.newSingleThreadExecutor(runnable -> {
+        final Thread thread = new Thread(runnable, "Vibration");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     public static AudioAndHapticFeedbackManager getInstance() {
         return sInstance;
@@ -68,7 +79,13 @@ public final class AudioAndHapticFeedbackManager {
         if (mVibrator == null || milliseconds <= 0) {
             return;
         }
-        mVibrator.vibrate(milliseconds);
+        // This is a blocking call to the system, so don't make key presses wait for it.
+        final Vibrator vibrator = mVibrator;
+        try {
+            sVibrationExecutor.execute(() -> vibrator.vibrate(milliseconds));
+        } catch (RejectedExecutionException e) {
+            vibrator.vibrate(milliseconds);
+        }
     }
 
     private boolean reevaluateIfSoundIsOn() {

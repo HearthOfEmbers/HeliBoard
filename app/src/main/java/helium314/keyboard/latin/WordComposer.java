@@ -76,13 +76,25 @@ public final class WordComposer {
 
     /** creates a copy of the internal state (currently reuses mInputPointers though, so don't use this for other purpose than getting suggestions) */
     public WordComposer copy() {
-        return new WordComposer(this);
+        return new WordComposer(this, false);
     }
 
-    @SuppressWarnings("CopyConstructorMissesField")
-    private WordComposer(WordComposer other) {
+    /**
+     *  Same as {@link #copy()}, but with its own input pointers. To be used for getting suggestions on
+     *  a different thread while this WordComposer may be modified.
+     */
+    public WordComposer copyWithInputPointers() {
+        return new WordComposer(this, true);
+    }
+
+    private WordComposer(WordComposer other, boolean copyInputPointers) {
         mEvents = null;
-        mInputPointers = other.mInputPointers; // ideally we would have an actual copy, but for current use it should be ok
+        if (copyInputPointers) {
+            mInputPointers = new InputPointers(MAX_WORD_LENGTH);
+            mInputPointers.copy(other.mInputPointers);
+        } else {
+            mInputPointers = other.mInputPointers; // ideally we would have an actual copy, but for current use it should be ok
+        }
         mAutoCorrection = other.mAutoCorrection;
         mIsResumed = other.mIsResumed;
         mIsBatchMode = other.mIsBatchMode;
