@@ -152,6 +152,12 @@ public final class InputLogic {
     // Must only be accessed on the main thread.
     @Nullable private AsyncSuggestionRequest mPendingSuggestionRequest;
 
+    // The request that was still being computed when the input that is handled right now arrived, or null.
+    // It is not pending any more, but waiting for it is faster than starting over in case the input needs
+    // up-to-date suggestions. Only valid while that input is handled.
+    // Must only be accessed on the main thread.
+    @Nullable private AsyncSuggestionRequest mPostponedSuggestionRequest;
+
     /**
      * Create a new instance of the input logic.
      * @param latinIME the instance of the parent LatinIME. We should remove this when we can.
@@ -1809,8 +1815,8 @@ public final class InputLogic {
      * <p>
      * Everything that depends on the current state is read here on the main thread, so the
      * background thread only does the (possibly slow) dictionary lookup.
-     * Whoever relies on up-to-date suggestions, notably for auto-correction, needs to call
-     * {@link #finishPendingSuggestionUpdate(SettingsValues, long)} first.
+     * New input needs to call {@link #showOrPostponePendingSuggestionUpdate(SettingsValues, LatinIME.UIHandler)}
+     * first, so it does not work with suggestions that are about to be replaced.
      */
     public void performUpdateSuggestionStripAsync(SettingsValues settingsValues, InputStyle inputStyle) {
         mPendingSuggestionRequest = null;
@@ -1863,16 +1869,19 @@ public final class InputLogic {
      * the suggestions are up to date, or an update of the suggestion strip is pending in the handler.
      * So if suggestions are currently computed off the main thread, we show them if they are ready.
      * Otherwise we don't wait, but go back to the state before the computation was started, with
-     * the update pending in the handler. Then it's done later, or synchronously if really necessary
+     * the update pending in the handler. Then it's done later, or right away if really necessary.
+     * In the latter case the running computation is used instead of starting it again
      * (see {@link #commitCurrentAutoCorrection(SettingsValues, String, LatinIME.UIHandler)}).
      */
     private void showOrPostponePendingSuggestionUpdate(SettingsValues settingsValues, LatinIME.UIHandler handler) {
+        mPostponedSuggestionRequest = null;
         final AsyncSuggestionRequest request = mPendingSuggestionRequest;
         if (request == null) {
             return;
         }
         if (!finishPendingSuggestionUpdate(settingsValues, 0)) {
             handler.postUpdateSuggestionStrip(request.mInputStyle);
+            mPostponedSuggestionRequest = request;
         }
     }
 
@@ -1888,9 +1897,18 @@ public final class InputLogic {
         if (request == null) {
             return true;
         }
+        mPendingSuggestionRequest = null;
+        return showSuggestionsOfRequest(request, settingsValues, timeout);
+    }
+
+    /**
+     * Wait for the suggestions of the {@code request} for up to {@code timeout} ms and show them,
+     * like {@link #performUpdateSuggestionStripSync(SettingsValues, InputStyle)} does.
+     * @return whether the suggestions were computed in time and are for the current word
+     */
+    private boolean showSuggestionsOfRequest(AsyncSuggestionRequest request, SettingsValues settingsValues, long timeout) {
         // This line may cause the current thread to wait.
         final SuggestedWords suggestedWords = request.mHolder.get(null, timeout);
-        mPendingSuggestionRequest = null;
         if (suggestedWords == null) {
             return false;
         }
@@ -1917,6 +1935,7 @@ public final class InputLogic {
     /** Makes sure that suggestions that are currently computed off the main thread will not be shown. */
     public void cancelPendingSuggestionUpdate() {
         mPendingSuggestionRequest = null;
+        mPostponedSuggestionRequest = null;
     }
 
     /**
@@ -2487,8 +2506,9 @@ public final class InputLogic {
      */
     private void commitCurrentAutoCorrection(SettingsValues settingsValues, String separator, LatinIME.UIHandler handler) {
         // Complete any pending suggestions query first
-        if (!finishPendingSuggestionUpdate(settingsValues, Constants.GET_SUGGESTED_WORDS_TIMEOUT)
-                || handler.hasPendingUpdateSuggestions()) {
+        if (handler.hasPendingUpdateSuggestions()) {
+            // get it now, because cancelling the update also forgets about this request
+            final AsyncSuggestionRequest runningRequest = mPostponedSuggestionRequest;
             handler.cancelUpdateSuggestionStrip();
             // To know the input style here, we should retrieve the in-flight "update suggestions"
             // message and read its arg1 member here. However, the Handler class does not let
@@ -2498,7 +2518,16 @@ public final class InputLogic {
             // for application-specified completions. As for recorrections, we never auto-correct,
             // so we don't come here either. Hence, the input style is necessarily
             // INPUT_STYLE_TYPING.
-            performUpdateSuggestionStripSync(settingsValues, InputStyle.TYPING);
+            if (runningRequest != null && runningRequest.mInputStyle == InputStyle.TYPING
+                    && runningRequest.mTypedWord.equals(mWordComposer.getTypedWord())) {
+                // The suggestions we need are already being computed off the main thread, and the user
+                // was faster. Wait for the remaining time instead of computing them again, which would
+                // only start after the running computation is done.
+                // If this takes too long we go without up-to-date suggestions, like in the synchronous update.
+                showSuggestionsOfRequest(runningRequest, settingsValues, Constants.GET_SUGGESTED_WORDS_TIMEOUT);
+            } else {
+                performUpdateSuggestionStripSync(settingsValues, InputStyle.TYPING);
+            }
         }
         SuggestedWordInfo autoCorrectionOrNull = mWordComposer.getAutoCorrectionOrNull();
         String typedWord = mWordComposer.getTypedWord();

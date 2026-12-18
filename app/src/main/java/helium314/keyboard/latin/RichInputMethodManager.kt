@@ -279,7 +279,7 @@ private class InputMethodInfoCache(private val imm: InputMethodManager, private 
     @get:Synchronized
     val enabledInputMethodList: List<InputMethodInfo> get() {
         cachedEnabledInputMethodList?.let { return it }
-        val list = imm.enabledInputMethodList ?: emptyList()
+        val list = imm.enabledInputMethodList
         cachedEnabledInputMethodList = list
         return list
     }
