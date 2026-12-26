@@ -17,15 +17,18 @@ import android.graphics.Paint;
 import android.graphics.Paint.Align;
 import android.graphics.PorterDuff;
 import android.graphics.Rect;
+import android.graphics.RenderNode;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.NinePatchDrawable;
+import android.os.Build;
 import android.text.TextUtils;
 import android.util.AttributeSet;
 import android.view.View;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RequiresApi;
 
 import helium314.keyboard.keyboard.emoji.EmojiPageKeyboardView;
 import helium314.keyboard.keyboard.internal.KeyDrawParams;
@@ -42,6 +45,7 @@ import helium314.keyboard.latin.suggestions.MoreSuggestionsView;
 import helium314.keyboard.latin.utils.TypefaceUtils;
 
 import java.util.HashSet;
+import java.util.List;
 
 /** A view that renders a virtual {@link Keyboard}. */
 // todo: this ThemeStyle-dependent stuff really should not be in here!
@@ -84,6 +88,7 @@ public class KeyboardView extends View {
     private boolean mInvalidateAllKeys;
     /** The keys that should be drawn */
     private final HashSet<Key> mInvalidatedKeys = new HashSet<>();
+    @Nullable private KeyDisplayLists mKeyDisplayLists;
     /** The working rectangle for clipping */
     private final Rect mClipRect = new Rect();
     /** The keyboard bitmap buffer for faster updates */
@@ -163,6 +168,9 @@ public class KeyboardView extends View {
 
     public void setHardwareAcceleratedDrawingEnabled(final boolean enabled) {
         if (!enabled) return;
+        // The main keyboard has independently retained keys on Android 10+. An extra
+        // full-keyboard texture would have to be updated on every press and release.
+        if (Build.VERSION.SDK_INT >= 29 && this instanceof MainKeyboardView) return;
         setLayerType(LAYER_TYPE_HARDWARE, null);
     }
 
@@ -309,8 +317,10 @@ public class KeyboardView extends View {
         // Calculate clip region and set.
         final boolean drawAllKeys = mInvalidateAllKeys || mInvalidatedKeys.isEmpty();
         final boolean isHardwareAccelerated = canvas.isHardwareAccelerated();
-        // TODO: Confirm if it's really required to draw all keys when hardware acceleration is on.
-        if (drawAllKeys || isHardwareAccelerated) {
+        if (isHardwareAccelerated && Build.VERSION.SDK_INT >= 29 && this instanceof MainKeyboardView) {
+            if (mKeyDisplayLists == null) mKeyDisplayLists = new KeyDisplayLists();
+            mKeyDisplayLists.draw(this, canvas, keyboard.getSortedKeys(), drawAllKeys);
+        } else if (drawAllKeys || isHardwareAccelerated) {
             if (!isHardwareAccelerated && background != null) {
                 // Need to draw keyboard background on {@link #mOffscreenBuffer}.
                 canvas.drawColor(Color.BLACK, PorterDuff.Mode.CLEAR);
@@ -344,12 +354,48 @@ public class KeyboardView extends View {
         mInvalidateAllKeys = false;
     }
 
+    /**
+     * Hardware canvases need a complete display list even for a one-key change. Retain the
+     * recording for each unchanged key. Layout changes go through invalidateAllKeys(), and
+     * Android may independently discard a recording under memory pressure.
+     */
+    @RequiresApi(29)
+    private static final class KeyDisplayLists {
+        private RenderNode[] nodes = new RenderNode[0];
+
+        void draw(KeyboardView view, Canvas canvas, List<Key> keys, boolean redrawAll) {
+            if (nodes.length != keys.size()) nodes = new RenderNode[keys.size()];
+            for (int i = 0; i < nodes.length; i++) {
+                final Key key = keys.get(i);
+                RenderNode node = nodes[i];
+                if (node == null) {
+                    node = nodes[i] = new RenderNode("Key");
+                    node.setClipToBounds(false); // Allow shadows and custom labels.
+                }
+                if (redrawAll || !node.hasDisplayList() || view.mInvalidatedKeys.contains(key)) {
+                    final int x = key.getDrawX() + view.getPaddingLeft();
+                    final int y = key.getY() + view.getPaddingTop();
+                    node.setPosition(x, y, x + key.getDrawWidth(), y + key.getHeight());
+                    final Canvas recording = node.beginRecording();
+                    view.drawKeyAtOrigin(key, recording, view.mPaint);
+                    node.endRecording();
+                }
+                canvas.drawRenderNode(node);
+            }
+        }
+    }
+
     private void onDrawKey(@NonNull final Key key, @NonNull final Canvas canvas,
             @NonNull final Paint paint) {
         final int keyDrawX = key.getDrawX() + getPaddingLeft();
         final int keyDrawY = key.getY() + getPaddingTop();
         canvas.translate(keyDrawX, keyDrawY);
+        drawKeyAtOrigin(key, canvas, paint);
+        canvas.translate(-keyDrawX, -keyDrawY);
+    }
 
+    private void drawKeyAtOrigin(@NonNull final Key key, @NonNull final Canvas canvas,
+            @NonNull final Paint paint) {
         final KeyVisualAttributes attr = key.getVisualAttributes();
         // don't use the raw key height, linear font scaling with height is too extreme
         final KeyDrawParams params = mKeyDrawParams.mayCloneAndUpdateParams((int) (key.getHeight() * mKeyScaleForText), attr);
@@ -361,8 +407,6 @@ public class KeyboardView extends View {
             onDrawKeyBackground(key, canvas, background);
         }
         onDrawKeyTopVisuals(key, canvas, paint, params);
-
-        canvas.translate(-keyDrawX, -keyDrawY);
     }
 
     // Draw key background.
@@ -645,10 +689,12 @@ public class KeyboardView extends View {
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        mKeyDisplayLists = null;
         freeOffscreenBuffer();
     }
 
     public void deallocateMemory() {
+        mKeyDisplayLists = null;
         freeOffscreenBuffer();
     }
 

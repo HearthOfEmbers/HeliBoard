@@ -84,7 +84,9 @@ fun AppearanceScreen(
         Settings.PREF_BOTTOM_ROW_SCALE_PREFIX,
         Settings.PREF_BOTTOM_PADDING_SCALE_PREFIX,
         Settings.PREF_SIDE_PADDING_SCALE_PREFIX,
-        Settings.PREF_SPACE_BAR_TEXT,
+        Settings.PREF_SHOW_SPACE_BAR_LABEL,
+        if (prefs.getBoolean(Settings.PREF_SHOW_SPACE_BAR_LABEL, !prefs.getString(Settings.PREF_SPACE_BAR_TEXT, "").isNullOrEmpty()))
+            Settings.PREF_SPACE_BAR_TEXT else null,
         SettingsWithoutKey.CUSTOM_FONT,
         Settings.PREF_FONT_SCALE,
         if (prefs.getBoolean(Settings.PREF_SHOW_HINTS, Defaults.PREF_SHOW_HINTS)) Settings.PREF_HINT_FONT_SCALE else null,
@@ -302,6 +304,10 @@ fun createAppearanceSettings(context: Context) = listOf(
             range = 0f..3f,
             description = { "${(100 * it).toInt()}%" }
         ) { KeyboardSwitcher.getInstance().setThemeNeedsReload() }
+    },
+    Setting(context, Settings.PREF_SHOW_SPACE_BAR_LABEL, R.string.show_space_bar_label, R.string.show_space_bar_label_summary) {
+        val customLabel = LocalContext.current.prefs().getString(Settings.PREF_SPACE_BAR_TEXT, "")
+        SwitchPreference(it, !customLabel.isNullOrEmpty()) { KeyboardSwitcher.getInstance().setThemeNeedsReload() }
     },
     Setting(context, Settings.PREF_SPACE_BAR_TEXT, R.string.prefs_space_bar_text) {
         TextInputPreference(it, Defaults.PREF_SPACE_BAR_TEXT)

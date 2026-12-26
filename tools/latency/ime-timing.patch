@@ -1,0 +1,91 @@
+--- a/app/src/main/java/helium314/keyboard/keyboard/MainKeyboardView.java
++++ b/app/src/main/java/helium314/keyboard/keyboard/MainKeyboardView.java
+@@ -593,6 +593,17 @@
+     @SuppressLint("ClickableViewAccessibility")
+     @Override
+     public boolean onTouchEvent(final MotionEvent event) {
++        if (event.getActionMasked() != MotionEvent.ACTION_DOWN) return handleTouch(event);
++        final long start = System.nanoTime();
++        helium314.keyboard.latin.RichInputConnection.probeStart();
++        try {
++            return handleTouch(event);
++        } finally {
++            helium314.keyboard.latin.RichInputConnection.probeFinish(start, System.nanoTime());
++        }
++    }
++
++    private boolean handleTouch(final MotionEvent event) {
+         if (getKeyboard() == null) {
+             return false;
+         }
+--- a/app/src/main/java/helium314/keyboard/keyboard/PointerTracker.java
++++ b/app/src/main/java/helium314/keyboard/keyboard/PointerTracker.java
+@@ -795,6 +795,7 @@
+                     || key.altCodeWhileTyping()) return false;
+         } else if (!isTapLetter(key) || mKeySwipeAllowed) return false;
+         final Event event = touchEvent(key.getCode(), x, y);
++        helium314.keyboard.latin.RichInputConnection.probeListener = System.nanoTime();
+         if (!sListener.onTouchKey(event, null)) return false;
+         // Only consume the configured swipe after the editor has accepted an early space.
+         // Unsupported fields and accessibility input retain their ordinary controls.
+--- a/app/src/main/java/helium314/keyboard/latin/RichInputConnection.java
++++ b/app/src/main/java/helium314/keyboard/latin/RichInputConnection.java
+@@ -147,6 +147,38 @@
+     private boolean mComposingRegionMayExtendPastCursor = true;
+
+     private final InputMethodService mParent;
++
++    // Only used in the separate diagnostic build. No key, coordinates, text or
++    // package history is kept. The test editor must explicitly request timing.
++    private static final String PROBE = "local.heliboard.probe.TIMING";
++    private static long probeCall, probeSent;
++    private static boolean probeActive;
++    public static long probeListener;
++    private static RichInputConnection probeConnection;
++
++    public static void probeStart() {
++        probeActive = true;
++        probeListener = probeCall = probeSent = 0;
++    }
++
++    public static void probeFinish(long start, long time) {
++        RichInputConnection connection = probeConnection;
++        probeConnection = null;
++        probeActive = false;
++        if (connection == null || probeListener == 0) return;
++        var info = connection.mParent.getCurrentInputEditorInfo();
++        if (info == null || !"local.heliboard.probe".equals(info.packageName)
++                || !PROBE.equals(info.privateImeOptions)) return;
++        Bundle data = new Bundle();
++        data.putLongArray("times", new long[]{start, probeListener, probeCall, probeSent, time});
++        connection.performPrivateCommand(PROBE, data);
++    }
++
++    private void probeEditDone(long time) {
++        if (!probeActive) return;
++        probeSent = time;
++        probeConnection = this;
++    }
+     private InputConnection mIC;
+     private int mNestLevel;
+
+@@ -434,7 +466,9 @@
+         onComposingTextReplaced();
+         if (isConnected()) {
+             final CharSequence outgoingText = wholeWord || text instanceof String ? text : fixSpanBoundaries(text);
++            probeCall = System.nanoTime();
+             mIC.commitText(outgoingText, newCursorPosition);
++            probeEditDone(System.nanoTime());
+         }
+     }
+
+@@ -856,7 +890,9 @@
+         if (isConnected()) {
+             if (DebugFlags.DEBUG_ENABLED)
+                 Log.d(TAG, "setting composing text of length "+text.length()); // don't log actual text
++            probeCall = System.nanoTime();
+             mIC.setComposingText(text, newCursorPosition);
++            probeEditDone(System.nanoTime());
+             if (!Settings.getValues().mInputAttributes.mShouldShowSuggestions && text.length() > 0) {
+                 // We have a field that disables suggestions, but still committed text is set.
+                 // This might lead to weird bugs (e.g. https://github.com/HeliBorg/HeliBoard/issues/225), so better do

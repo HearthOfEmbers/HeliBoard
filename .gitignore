@@ -1,6 +1,8 @@
 *.iml
 .idea
 .gradle
+.signing/
+/dist/
 .kotlin
 local.properties
 .DS_Store
@@ -13,5 +15,6 @@ app/.attach_*
 fastlane/Appfile
 tools/*.txt
 *.patch
+!tools/latency/ime-timing.patch
 *.diff
 *.sh

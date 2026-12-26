@@ -16,6 +16,7 @@ import android.view.MotionEvent;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
+import helium314.keyboard.event.Event;
 import helium314.keyboard.event.HapticEvent;
 import helium314.keyboard.keyboard.internal.BatchInputArbiter;
 import helium314.keyboard.keyboard.internal.BatchInputArbiter.BatchInputArbiterListener;
@@ -133,6 +134,9 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
 
     // The current key where this pointer is.
     private Key mCurrentKey = null;
+    // Non-null from early dispatch until release. An UP must never type this key twice.
+    @Nullable private Event mKeySentOnPress;
+    private boolean mReleasedByNewerTouch;
     // The position where the current key was recognized for the first time.
     private int mKeyX;
     private int mKeyY;
@@ -510,26 +514,27 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
         CoordinateUtils.copy(outCoords, mDownCoordinates);
     }
 
-    private Key onDownKey(final int x, final int y, final long eventTime) {
+    private Key onDownKey(final int x, final int y, final long eventTime, final Key hit) {
         mDownTime = eventTime;
         CoordinateUtils.set(mDownCoordinates, x, y);
         mBogusMoveEventDetector.onDownKey();
-        return onMoveToNewKey(onMoveKeyInternal(x, y), x, y);
+        updateLastPosition(x, y);
+        return onMoveToNewKey(hit, x, y);
     }
 
     private static int getDistance(final int x1, final int y1, final int x2, final int y2) {
         return (int)Math.hypot(x1 - x2, y1 - y2);
     }
 
-    private Key onMoveKeyInternal(final int x, final int y) {
+    private void updateLastPosition(final int x, final int y) {
         mBogusMoveEventDetector.onMoveKey(getDistance(x, y, mLastX, mLastY));
         mLastX = x;
         mLastY = y;
-        return mKeyDetector.detectHitKey(x, y);
     }
 
     private Key onMoveKey(final int x, final int y) {
-        return onMoveKeyInternal(x, y);
+        updateLastPosition(x, y);
+        return mKeyDetector.detectHitKey(x, y);
     }
 
     private Key onMoveToNewKey(final Key newKey, final int x, final int y) {
@@ -647,6 +652,7 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
 
     private void onDownEvent(final int x, final int y, final long eventTime,
             final KeyDetector keyDetector) {
+        mReleasedByNewerTouch = false;
         setKeyDetectorInner(keyDetector);
         if (DEBUG_EVENT) {
             printTouchEvent("onDownEvent:", x, y, eventTime);
@@ -665,6 +671,7 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
             }
         }
 
+        final Keyboard hitKeyboard = mKeyboard;
         final Key key = getKeyOn(x, y);
         mBogusMoveEventDetector.onActualDownEvent(x, y);
         if (key != null && key.isModifier()) {
@@ -677,9 +684,18 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
                 sPointerTrackerQueue.releaseAllPointers(eventTime);
             }
         }
+        // Seal the previous letter before another thumb edits the composition. A second
+        // thumb starting a word also confirms a pending space tap. A swipe or a long
+        // press on space still belongs to the cursor/language controls.
+        if (sPointerTrackerQueue.getOldestElement() instanceof PointerTracker older
+                && (older.mKeySentOnPress != null || (isTapLetter(key) && older.canFinishSpaceTap(eventTime)))) {
+            older.mReleasedByNewerTouch = true;
+            sPointerTrackerQueue.releaseAllPointers(eventTime);
+        }
         sPointerTrackerQueue.add(this);
-        onDownEventInternal(x, y, eventTime);
-        if (!sGestureEnabler.shouldHandleGesture()) {
+        // A previous pointer's release can switch keyboards. Otherwise reuse this hit.
+        onDownEventInternal(x, y, eventTime, mKeyboard == hitKeyboard ? key : getKeyOn(x, y));
+        if (mKeySentOnPress != null || !sGestureEnabler.shouldHandleGesture()) {
             return;
         }
         // A gesture should start only from a non-modifier key. Note that the gesture detection is
@@ -705,8 +721,9 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
         }
     }
 
-    private void onDownEventInternal(final int x, final int y, final long eventTime) {
-        Key key = onDownKey(x, y, eventTime);
+    private void onDownEventInternal(final int x, final int y, final long eventTime, final Key hit) {
+        mKeySentOnPress = null;
+        Key key = onDownKey(x, y, eventTime, hit);
         // Key selection by dragging finger is allowed when 1) key selection by dragging finger is
         // enabled by configuration, 2) this pointer starts dragging from modifier key, or 3) this
         // pointer's KeyDetector always allows key selection by dragging finger, such as
@@ -722,24 +739,93 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
         mIsTrackingForActionDisabled = false;
         resetKeySelectionByDraggingFinger();
         if (key != null) {
-            // This onPress call may have changed keyboard layout. Those cases are detected at
-            // {@link #setKeyboard}. In those cases, we should update key according to the new
-            // keyboard layout.
-            // Also height difference between keyboards needs to be considered.
-            if (callListenerOnPressAndCheckKeyboardLayoutChange(key, 0)) {
-                final int yOffset = keyboardChangeOccupiedHeightDifference;
-                keyboardChangeOccupiedHeightDifference = 0;
-                CoordinateUtils.set(mDownCoordinates, x, y + yOffset);
-                key = onDownKey(x, y + yOffset, eventTime);
+            if (!tryTypeOnPress(key, x, y, eventTime)) {
+                // A modifier may change the layout on press. Hit-test the new layout.
+                if (callListenerOnPressAndCheckKeyboardLayoutChange(key, 0)) {
+                    final int yOffset = keyboardChangeOccupiedHeightDifference;
+                    keyboardChangeOccupiedHeightDifference = 0;
+                    key = onDownKey(x, y + yOffset, eventTime, getKeyOn(x, y + yOffset));
+                }
+                startRepeatKey(key);
+                startLongPressTimer(key);
+            } else if (mKeyboardLayoutHasBeenChanged) {
+                // Typing a capital can immediately change the layout. Highlight the key
+                // on the visible keyboard, keeping the original case in mKeySentOnPress.
+                final Key visible = getKeyOn(x, y);
+                if (isTapLetter(visible) || (visible != null && visible.getCode() == Constants.CODE_SPACE))
+                    key = onMoveToNewKey(visible, x, y);
+                mKeyboardLayoutHasBeenChanged = false;
             }
-
-            startRepeatKey(key);
-            startLongPressTimer(key);
             setPressedKeyGraphics(key, eventTime);
             mStartX = x;
             mStartY = y;
             mStartTime = SystemClock.elapsedRealtime();
         }
+    }
+
+    private boolean canFinishSpaceTap(long eventTime) {
+        return mCurrentKey != null && mCurrentKey.getCode() == Constants.CODE_SPACE
+                && getActivePointerTrackerCount() == 1 && Settings.getValues().mTypeOnPress
+                && mKeyboard.mId.getElement().isAlphabet() && !sInGesture
+                && !mInHorizontalSwipe && !mInVerticalSwipe && !mIsInDraggingFinger
+                && !mIsTrackingForActionDisabled && !isShowingPopupKeysPanel()
+                && eventTime - mDownTime < Settings.getValues().mKeyLongpressTimeout;
+    }
+
+    private static boolean isTapLetter(Key key) {
+        if (key == null || !key.isEnabled() || key.isRepeatable() || key.altCodeWhileTyping()) return false;
+        final int code = key.getCode();
+        return (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z');
+    }
+
+    private Event touchEvent(int code, int x, int y) {
+        final boolean proximity = mKeyboard.hasProximityCharsCorrection(code);
+        return Event.createSoftwareKeypressEvent(code, 0,
+                proximity ? mKeyDetector.getTouchX(x) : Constants.NOT_A_COORDINATE,
+                proximity ? mKeyDetector.getTouchY(y) : Constants.NOT_A_COORDINATE, false);
+    }
+
+    private boolean tryTypeOnPress(Key key, int x, int y, long eventTime) {
+        if (!Settings.getValues().mTypeOnPress || sInGesture || mIsDetectingGesture
+                || mIsTrackingForActionDisabled || getActivePointerTrackerCount() != 1
+                || !mKeyboard.mId.getElement().isAlphabet() || mKeyDetector.alwaysAllowsKeySelectionByDraggingFinger())
+            return false;
+        if (key.getCode() == Constants.CODE_SPACE) {
+            if (!Settings.getValues().mSpaceOnPress || !key.isEnabled() || key.isRepeatable()
+                    || key.altCodeWhileTyping()) return false;
+        } else if (!isTapLetter(key) || mKeySwipeAllowed) return false;
+        final Event event = touchEvent(key.getCode(), x, y);
+        if (!sListener.onTouchKey(event, null)) return false;
+        // Only consume the configured swipe after the editor has accepted an early space.
+        // Unsupported fields and accessibility input retain their ordinary controls.
+        if (mKeySwipeAllowed) {
+            mKeySwipeAllowed = false;
+            sInKeySwipe = false;
+        }
+        mKeySentOnPress = event;
+        sTimerProxy.startTypingStateTimer(key);
+        sTypingTimeRecorder.onCodeInput(key.getCode(), eventTime);
+        sTimerProxy.cancelLongPressShiftKeyTimer();
+        sTimerProxy.cancelLongPressAlphaSymbolKeyTimer();
+        return true;
+    }
+
+    private void slideHeldLetter(int x, int y, long eventTime) {
+        if (mKeySentOnPress.getCodePoint() == Constants.CODE_SPACE) return;
+        final Key key = mKeyDetector.detectHitKey(x, y);
+        if (!isTapLetter(key) || !mKeyboard.mId.getElement().isAlphabet()) return;
+        // Shift may have been consumed on DOWN. Preserve the case of the original touch.
+        final int code = Character.isUpperCase(mKeySentOnPress.getCodePoint())
+                ? Character.toUpperCase(key.getCode()) : Character.toLowerCase(key.getCode());
+        if (code == mKeySentOnPress.getCodePoint() || mCurrentKey == null
+                || mCurrentKey.squaredDistanceToEdge(mKeyDetector.getTouchX(x), mKeyDetector.getTouchY(y))
+                        < mKeyDetector.getKeyHysteresisDistanceSquared(false)) return;
+        final Event replacement = touchEvent(code, x, y);
+        if (!sListener.onTouchKey(replacement, mKeySentOnPress)) return;
+        mKeySentOnPress = replacement;
+        setReleasedKeyGraphics(mCurrentKey, true);
+        onMoveToNewKey(key, x, y);
+        setPressedKeyGraphics(key, eventTime);
     }
 
     private void startKeySelectionByDraggingFinger(Key key) {
@@ -759,6 +845,7 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
 
     private void resetKeySelectionByDraggingFinger() {
         mIsInDraggingFinger = false;
+        if (!mIsInSlidingKeyInput) return;
         mIsInSlidingKeyInput = false;
         sDrawingProxy.showSlidingKeyInputPreview(null);
     }
@@ -810,6 +897,10 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
             printTouchEvent("onMoveEvent:", x, y, eventTime);
         }
         if (mIsTrackingForActionDisabled) {
+            return;
+        }
+        if (mKeySentOnPress != null) {
+            slideHeldLetter(x, y, eventTime);
             return;
         }
 
@@ -870,7 +961,7 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
                     x, y, Constants.printableCode(key.getCode())));
         }
         onUpEventInternal(x, y, eventTime);
-        onDownEventInternal(x, y, eventTime);
+        onDownEventInternal(x, y, eventTime, getKeyOn(x, y));
     }
 
     private void processDraggingFingerOutFromOldKey(final Key oldKey) {
@@ -1034,10 +1125,15 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
     }
 
     private void onUpEvent(final int x, final int y, final long eventTime) {
+        // An early key may already have been released by a newer thumb's DOWN. Its real
+        // UP must not release that newer pointer (which might still be sliding).
+        if (mReleasedByNewerTouch) return;
         if (DEBUG_EVENT) {
             printTouchEvent("onUpEvent  :", x, y, eventTime);
         }
 
+        // Some touch controllers only report the last position in UP.
+        if (mKeySentOnPress != null && !mIsTrackingForActionDisabled) slideHeldLetter(x, y, eventTime);
         sTimerProxy.cancelUpdateBatchInputTimer(this);
         if (!sInGesture) {
             if (mCurrentKey != null && mCurrentKey.isModifier()) {
@@ -1060,6 +1156,7 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
         if (DEBUG_EVENT) {
             printTouchEvent("onPhntEvent:", mLastX, mLastY, eventTime);
         }
+        if (mKeySentOnPress != null) mReleasedByNewerTouch = true;
         onUpEventInternal(mLastX, mLastY, eventTime);
         cancelTrackingForAction();
     }
@@ -1076,6 +1173,13 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
         mCurrentRepeatingKeyCode = Constants.NOT_A_CODE;
         // Release the last pressed key.
         setReleasedKeyGraphics(currentKey, true);
+
+        if (mKeySentOnPress != null) {
+            final int code = mKeySentOnPress.getCodePoint();
+            mKeySentOnPress = null;
+            callListenerOnRelease(currentKey, code, false);
+            return;
+        }
 
         if (mInHorizontalSwipe && currentKey.getCode() == KeyCode.DELETE) {
             sListener.onUpWithDeletePointerActive();
@@ -1153,7 +1257,7 @@ public final class PointerTracker implements PointerTrackerQueue.Element,
 
     public void onLongPressed() {
         sTimerProxy.cancelLongPressTimersOf(this);
-        if (isShowingPopupKeysPanel()) {
+        if (mKeySentOnPress != null || isShowingPopupKeysPanel()) {
             return;
         }
         final Key key = getKey();

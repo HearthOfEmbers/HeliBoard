@@ -47,6 +47,7 @@ public final class WordComposer {
 
     // Cache these values for performance
     private CharSequence mTypedWordCache;
+    private Event mLastAppliedEvent;
     private int mCapsCount;
     private int mDigitsCount;
     private CapsMode mCapitalizedMode;
@@ -142,6 +143,7 @@ public final class WordComposer {
     }
 
     private void refreshTypedWordCache() {
+        mLastAppliedEvent = null;
         int oldSize = mCodePointSize;
         mTypedWordCache = mCombinerChain.getComposingWordWithCombiningFeedback();
         mCodePointSize = Character.codePointCount(mTypedWordCache, 0, mTypedWordCache.length());
@@ -178,6 +180,11 @@ public final class WordComposer {
      */
     @NonNull
     public Event processEvent(@NonNull final Event event) {
+        if (!event.isDead() && mCombinerChain.isPlainInput()) {
+            mLastAppliedEvent = null;
+            mEvents.add(event);
+            return event;
+        }
         final Event processedEvent = mCombinerChain.processEvent(mEvents, event);
         // The retained state of the combiner chain may have changed while processing the event,
         // so we need to update our cache.
@@ -207,6 +214,7 @@ public final class WordComposer {
         final int keyY = event.getY();
         final int newIndex = size();
         refreshTypedWordCache();
+        mLastAppliedEvent = event;
         if (!keepCursorPosition || newIndex == mCodePointSize)
             mCursorPositionWithinWord = mCodePointSize;
         // We may have deleted the last one.
@@ -235,7 +243,34 @@ public final class WordComposer {
         mAutoCorrection = null;
     }
 
+    public boolean isPlainInput() {
+        return !mIsResumed && !mIsBatchMode && !isCursorFrontOrMiddleOfComposingWord()
+                && mCombinerChain.isPlainInput();
+    }
+
+    /** Correct one held key in place. Never infer which key to replace from its spelling. */
+    public boolean replaceLastLetter(Event previous, Event replacement) {
+        if (previous != mLastAppliedEvent || !isComposingWord() || !isPlainInput()) return false;
+        final int oldCode = previous.getCodePoint();
+        final int newCode = replacement.getCodePoint();
+        // Case and digit counts stay the same, even if shift has changed since touch down.
+        if (!((oldCode >= 'a' && oldCode <= 'z' && newCode >= 'a' && newCode <= 'z')
+                || (oldCode >= 'A' && oldCode <= 'Z' && newCode >= 'A' && newCode <= 'Z'))
+                || !mCombinerChain.replaceLastLetter((char) oldCode, (char) newCode)) return false;
+        if (!mEvents.isEmpty() && mEvents.get(mEvents.size() - 1) == previous) {
+            mEvents.set(mEvents.size() - 1, replacement);
+        }
+        if (size() <= MAX_WORD_LENGTH) {
+            mInputPointers.addPointerAt(size() - 1, replacement.getX(), replacement.getY(), 0, 0);
+        }
+        refreshTypedWordCache();
+        mLastAppliedEvent = replacement;
+        mAutoCorrection = null;
+        return true;
+    }
+
     public void setCursorPositionWithinWord(final int posWithinWord) {
+        mLastAppliedEvent = null;
         mCursorPositionWithinWord = posWithinWord;
         // TODO: compute where that puts us inside the events
     }
@@ -262,6 +297,7 @@ public final class WordComposer {
      * @return true if the cursor is still inside the composing word, false otherwise.
      */
     public boolean moveCursorByAndReturnIfInsideComposingWord(final int expectedMoveAmount) {
+        mLastAppliedEvent = null;
         int actualMoveAmount = 0;
         int cursorPos = mCursorPositionWithinWord;
         // TODO: Don't make that copy. We can do this directly from mTypedWordCache.

@@ -70,6 +70,7 @@ final class SuggestionStripLayoutHelper {
     // increase towards the right for LTR scripts and the left for RTL scripts, starting with 0.
     // The position of the most important suggestion is in {@link #mCenterPositionInStrip}
     private final ArrayList<TextView> mWordViews;
+    private final CharSequence[] mLabels;
     private final ArrayList<View> mDividerViews;
     private final ArrayList<TextView> mDebugInfoViews;
 
@@ -126,6 +127,7 @@ final class SuggestionStripLayoutHelper {
         mSuggestionsCountInStrip = a.getInt(
                 R.styleable.SuggestionStripView_suggestionsCountInStrip,
                 DEFAULT_SUGGESTIONS_COUNT_IN_STRIP);
+        mLabels = new CharSequence[mSuggestionsCountInStrip];
         mCenterSuggestionWeight = ResourceUtils.getFraction(a,
                 R.styleable.SuggestionStripView_centerSuggestionPercentile,
                 DEFAULT_CENTER_SUGGESTION_PERCENTILE);
@@ -328,15 +330,18 @@ final class SuggestionStripLayoutHelper {
         final TextView centerWordView = mWordViews.get(mCenterPositionInStrip);
         final int stripWidth = stripView.getWidth();
         final int centerWidth = getSuggestionWidth(mCenterPositionInStrip, stripWidth);
-        if (wordCountToShow == 1 || getTextScaleX(centerWordView.getText(), centerWidth,
+        if (wordCountToShow == 1 || getTextScaleX(mLabels[mCenterPositionInStrip], centerWidth,
                 centerWordView.getPaint()) < MIN_TEXT_XSCALE) {
             // Layout only the most relevant suggested word at the center of the suggestion strip
             // by consolidating all slots in the strip.
             final int countInStrip = 1;
             mMoreSuggestionsAvailable = (wordCountToShow > countInStrip);
             layoutWord(context, mCenterPositionInStrip, stripWidth - mPadding);
-            stripView.addView(centerWordView);
-            setLayoutWeight(centerWordView, 1.0f, ViewGroup.LayoutParams.MATCH_PARENT);
+            if (stripView.getChildCount() != 1 || stripView.getChildAt(0) != centerWordView) {
+                stripView.removeAllViews();
+                stripView.addView(centerWordView);
+                setLayoutWeight(centerWordView, 1.0f, ViewGroup.LayoutParams.MATCH_PARENT);
+            }
             if (SuggestionStripView.DEBUG_SUGGESTIONS) {
                 layoutDebugInfo(mCenterPositionInStrip, placerView, stripWidth);
             }
@@ -346,20 +351,25 @@ final class SuggestionStripLayoutHelper {
 
         final int countInStrip = mSuggestionsCountInStrip;
         mMoreSuggestionsAvailable = (wordCountToShow > countInStrip);
+        final boolean reuse = stripView.getChildCount() == 2 * countInStrip - 1
+                && stripView.getChildAt(0) == mWordViews.get(0);
+        if (!reuse) stripView.removeAllViews();
         @SuppressWarnings("unused")
         int x = 0;
         for (int positionInStrip = 0; positionInStrip < countInStrip; positionInStrip++) {
             if (positionInStrip != 0) {
                 final View divider = mDividerViews.get(positionInStrip);
                 // Add divider if this isn't the left most suggestion in suggestions strip.
-                addDivider(stripView, divider);
+                if (!reuse) addDivider(stripView, divider);
                 x += divider.getMeasuredWidth();
             }
 
             final int width = getSuggestionWidth(positionInStrip, stripWidth);
             final TextView wordView = layoutWord(context, positionInStrip, width);
-            stripView.addView(wordView);
-            setLayoutWeight(wordView, getSuggestionWeight(positionInStrip), ViewGroup.LayoutParams.MATCH_PARENT);
+            if (!reuse) {
+                stripView.addView(wordView);
+                setLayoutWeight(wordView, getSuggestionWeight(positionInStrip), ViewGroup.LayoutParams.MATCH_PARENT);
+            }
             x += wordView.getMeasuredWidth();
 
             if (SuggestionStripView.DEBUG_SUGGESTIONS) {
@@ -387,7 +397,7 @@ final class SuggestionStripLayoutHelper {
      */
     private TextView layoutWord(final Context context, final int positionInStrip, final int width) {
         final TextView wordView = mWordViews.get(positionInStrip);
-        final CharSequence word = wordView.getText();
+        final CharSequence word = mLabels[positionInStrip];
         if (positionInStrip == mCenterPositionInStrip && mMoreSuggestionsAvailable) {
             wordView.setCompoundDrawablesWithIntrinsicBounds(null, null, null, mMoreSuggestionsHint);
             // HACK: Align with other TextViews that have no compound drawables.
@@ -447,7 +457,8 @@ final class SuggestionStripLayoutHelper {
         // Clear all suggestions first
         for (int positionInStrip = 0; positionInStrip < maxSuggestionInStrip; ++positionInStrip) {
             final TextView wordView = mWordViews.get(positionInStrip);
-            wordView.setText(null);
+            // Measure the incoming labels first and set each visible TextView just once.
+            mLabels[positionInStrip] = "";
             wordView.setTag(null);
             // Make this inactive for touches in {@link #layoutWord(int,int)}.
             if (SuggestionStripView.DEBUG_SUGGESTIONS) {
@@ -467,7 +478,7 @@ final class SuggestionStripLayoutHelper {
             // {@link TextView#getTag()} is used to get the index in suggestedWords at
             // {@link SuggestionStripView#onClick(View)}.
             wordView.setTag(indexInSuggestedWords);
-            wordView.setText(getStyledSuggestedWord(suggestedWords, indexInSuggestedWords));
+            mLabels[positionInStrip] = getStyledSuggestedWord(suggestedWords, indexInSuggestedWords);
             wordView.setTextColor(getSuggestionTextColor(suggestedWords, indexInSuggestedWords));
             KeyboardTypeface.applyToTextView(wordView);
             if (SuggestionStripView.DEBUG_SUGGESTIONS) {
@@ -573,21 +584,13 @@ final class SuggestionStripLayoutHelper {
         if (TextUtils.isEmpty(text)) {
             return 0;
         }
-        final int length = text.length();
-        final float[] widths = new float[length];
-        final int count;
         final Typeface savedTypeface = paint.getTypeface();
         try {
             paint.setTypeface(getTextTypeface(text));
-            count = paint.getTextWidths(text, 0, length, widths);
+            return (int)Math.ceil(paint.measureText(text, 0, text.length()));
         } finally {
             paint.setTypeface(savedTypeface);
         }
-        int width = 0;
-        for (int i = 0; i < count; i++) {
-            width += Math.round(widths[i] + 0.5f);
-        }
-        return width;
     }
 
     private static Typeface getTextTypeface(@Nullable final CharSequence text) {

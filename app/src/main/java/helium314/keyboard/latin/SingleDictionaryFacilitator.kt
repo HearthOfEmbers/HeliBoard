@@ -27,9 +27,19 @@ class SingleDictionaryFacilitator(private val dict: Dictionary) : DictionaryFaci
      * where a non-match is considered an absolute zero.
      * Other suggestion fields of combined matches are taken from the highest-score one.
      */
-    fun getSuggestions(words: List<String>): SuggestionResults {
+    @JvmOverloads
+    fun getSuggestions(words: List<String>, keyboard: Keyboard = KeyboardSwitcher.getInstance().keyboard!!): SuggestionResults {
         val suggestionResults = SuggestionResults(SuggestedWords.MAX_SUGGESTIONS, NgramContext.EMPTY_PREV_WORDS_INFO, false)
-        words.flatMap { word -> getSuggestions(word).distinctBy { it.word } } // Filter out duplicate results per word
+        if (words.size == 1) {
+            // Results are already in descending score order. The average of a single
+            // score is unchanged, so there is no need to group or clone candidates.
+            val seen = HashSet<String>()
+            for (info in getSuggestions(words[0], keyboard)) {
+                if (seen.add(info.word)) suggestionResults.add(info)
+            }
+            return suggestionResults
+        }
+        words.flatMap { word -> getSuggestions(word, keyboard).distinctBy { it.word } }
             .groupBy { it.word }
             .forEach { (_, results) ->
                 val info = results.maxBy { it.score }
@@ -40,11 +50,13 @@ class SingleDictionaryFacilitator(private val dict: Dictionary) : DictionaryFaci
     }
 
     // this will not work from spell checker if used together with a different keyboard app
-    fun getSuggestions(word: String): SuggestionResults {
+    fun getSuggestions(word: String) = getSuggestions(word, KeyboardSwitcher.getInstance().keyboard!!)
+
+    private fun getSuggestions(word: String, keyboard: Keyboard): SuggestionResults {
         val suggestionResults = getSuggestionResults(
             ComposedData.createForWord(word),
             NgramContext.getEmptyPrevWordsContext(0),
-            KeyboardSwitcher.getInstance().keyboard!!, // looks like actual keyboard doesn't matter (composed data doesn't contain coordinates)
+            keyboard,
             SettingsValuesForSuggestion(false, false),
             Suggest.SESSION_ID_TYPING, InputStyle.TYPING
         )

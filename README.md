@@ -1,4 +1,11 @@
-# HeliBoard
+# HeliBoard Fast
+
+This fork adds immediate English letter and space input, slide-to-correct taps, more conservative autocorrection for short words, and an adaptive Slate theme with a blank space bar. The ARM64 Fast build installs alongside HeliBoard and uses its own settings.
+
+[Fast prerelease](https://github.com/HearthOfEmbers/HeliBoard/releases/tag/v4.3-beta2-fast.1) · [Typing settings and build instructions](tools/latency/README.md) · [Latency measurements](tools/latency/RESULTS.md)
+
+## Upstream HeliBoard
+
 HeliBoard is a privacy-conscious and customizable open-source keyboard, based on AOSP / OpenBoard.
 Does not use internet permission, and thus is 100% offline.
 

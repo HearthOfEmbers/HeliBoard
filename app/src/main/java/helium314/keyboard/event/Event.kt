@@ -78,6 +78,13 @@ class Event private constructor(
 
     val isGesture: Boolean get() = EventType.GESTURE == eventType
 
+    private val isSimplePress: Boolean get() = eventType == EventType.INPUT_KEYPRESS &&
+        flags == FLAG_NONE && metaState == 0 && nextEvent == null
+
+    val isPlainSpace: Boolean get() = isSimplePress && codePoint == Constants.CODE_SPACE
+    val isPlainLatinLetter: Boolean get() = isSimplePress &&
+        (codePoint in 'a'.code..'z'.code || codePoint in 'A'.code..'Z'.code)
+
     // Returns whether this is a fake key press from the suggestion strip. This happens with
     // punctuation signs selected from the suggestion strip.
     val isSuggestionStripPress: Boolean get() = EventType.SUGGESTION_PICKED == eventType

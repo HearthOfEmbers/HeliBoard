@@ -127,6 +127,8 @@ class ShadowDictionaryFacilitatorImpl {
 class ShadowInputMethodService {
     companion object {
         var batchEdit = 0
+        val commits = mutableListOf<CharSequence>()
+        var lastCorrection: CorrectionInfo? = null
         var text = ""
         var selectionStart = 0
         var selectionEnd = 0
@@ -146,6 +148,8 @@ class ShadowInputMethodService {
 
         fun reset() {
             batchEdit = 0
+            commits.clear()
+            lastCorrection = null
             text = ""
             selectionStart = 0
             selectionEnd = 0
@@ -219,6 +223,7 @@ class ShadowInputMethodService {
         }
         // as per documentation: "This behaves like calling setComposingText(text, newCursorPosition) then finishComposingText()"
         override fun commitText(p0: CharSequence, p1: Int): Boolean {
+            commits.add(android.text.SpannedString(p0))
             setComposingText(p0, p1)
             finishComposingText()
             return true // whether we added the text
@@ -312,7 +317,10 @@ class ShadowInputMethodService {
             }
         }
         // only effect is flashing, so whatever...
-        override fun commitCorrection(p0: CorrectionInfo?): Boolean = true
+        override fun commitCorrection(p0: CorrectionInfo?): Boolean {
+            lastCorrection = p0
+            return true
+        }
         // implement only when necessary
         override fun getCursorCapsMode(p0: Int): Int = TODO("Not yet implemented")
         override fun deleteSurroundingTextInCodePoints(p0: Int, p1: Int): Boolean = TODO("Not yet implemented")

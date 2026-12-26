@@ -46,7 +46,11 @@ data class SuggestedWordInfo(
     var wordToReplace: String? = null
 
     var originalScore = 0 // relevant only for background data gathering, todo: remove when gathering period is over
-    val codePointCount by lazy { StringUtils.codePointCount(word) }
+    // Each keystroke creates many candidates. Cache only the primitive results, avoiding
+    // a synchronized lazy object and capturing lambda for each of these two properties.
+    private var cachedLength = -1
+    val codePointCount: Int
+        get() = if (cachedLength >= 0) cachedLength else StringUtils.codePointCount(word).also { cachedLength = it }
 
     var debugString = ""
 
@@ -69,7 +73,8 @@ data class SuggestedWordInfo(
     val isAppropriateForAutoCorrection get() = (kindAndFlags and KIND_FLAG_APPROPRIATE_FOR_AUTO_CORRECTION) != 0
             || (isKindOf(KIND_SHORTCUT) && Settings.getValues().mAutoCorrectShortcuts)
 
-    val isEmoji by lazy { isEmoji(word) }
+    private var emoji: Boolean? = null
+    val isEmoji: Boolean get() = emoji ?: isEmoji(word).also { emoji = it }
 
     fun codePointAt(i: Int) = word.codePointAt(i)
 

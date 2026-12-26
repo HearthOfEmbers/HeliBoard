@@ -15,10 +15,6 @@ android {
         targetSdk = 37
         versionCode = 4301
         versionName = "4.3-beta2"
-        ndk {
-            abiFilters.clear()
-            abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64"))
-        }
         proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
 
@@ -28,6 +24,13 @@ android {
             isShrinkResources = false
             isDebuggable = false
             isJniDebuggable = false
+        }
+        // Install next to a differently signed HeliBoard without replacing its settings or data.
+        create("fast") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".fast"
+            versionNameSuffix = "-fast"
+            matchingFallbacks += "release"
         }
         create("nouserlib") { // same as release, but does not allow the user to provide a library
             isMinifyEnabled = true
@@ -55,6 +58,10 @@ android {
             //isDefault = true // would be nice as default, but breaks unit test handling in Android Studio
         }
 
+        configureEach {
+            ndk.abiFilters.addAll(if (name == "fast") listOf("arm64-v8a")
+                else listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64"))
+        }
         androidComponents.onVariants { variant: ApplicationVariant ->
             if (variant.buildType == "debug") {
                 // got a little too big for GitHub after some dependency upgrades, so we remove the largest dictionary

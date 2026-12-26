@@ -240,7 +240,10 @@ class SuggestionStripView(context: Context, attrs: AttributeSet?, defStyle: Int)
     }
 
     fun setSuggestions(suggestions: SuggestedWords, isRtlLanguage: Boolean) {
-        clear()
+        // Keep the normal word views attached across consecutive typed prefixes. Preserve
+        // touch cancellation when the user is already pressing a suggestion.
+        clear(keepWords = !isExternalSuggestionVisible && suggestions !is PunctuationSuggestions &&
+            suggestedWords !is PunctuationSuggestions && wordViews.none { it.isPressed })
         setRtl(isRtlLanguage)
         suggestedWords = suggestions
         startIndexOfMoreSuggestions = layoutHelper.layoutAndReturnStartIndexOfMoreSuggestions(
@@ -478,8 +481,8 @@ class SuggestionStripView(context: Context, attrs: AttributeSet?, defStyle: Int)
         }
     }
 
-    private fun clear() {
-        suggestionsStrip.removeAllViews()
+    private fun clear(keepWords: Boolean = false) {
+        if (!keepWords) suggestionsStrip.removeAllViews()
         if (DEBUG_SUGGESTIONS) removeAllDebugInfoViews()
         if (!toolbarContainer.isVisible)
             suggestionsStrip.isVisible = true

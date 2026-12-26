@@ -24,6 +24,8 @@ class InputTransaction(
     private var requiresUpdateSuggestions = false
     private var didAffectContents = false
     private var didAutoCorrect = false
+    // Only for a settled, ordinary word followed by one keyboard space.
+    var commitSpaceWithWord = false
     /**
      * Indicate that this transaction requires some type of shift update.
      * @param updateType What type of shift update this requires.

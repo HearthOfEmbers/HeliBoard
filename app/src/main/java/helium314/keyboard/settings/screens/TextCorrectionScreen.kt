@@ -23,6 +23,7 @@ import helium314.keyboard.latin.R
 import helium314.keyboard.latin.permissions.PermissionsUtil
 import helium314.keyboard.latin.settings.Defaults
 import helium314.keyboard.latin.settings.Settings
+import helium314.keyboard.latin.settings.SettingsValues
 import helium314.keyboard.latin.utils.JniUtils
 import helium314.keyboard.latin.utils.Log
 import helium314.keyboard.latin.utils.ToolbarMode
@@ -144,7 +145,7 @@ fun createCorrectionSettings(context: Context) = listOf(
             range = 0f..1f,
             description = {
                 val text = when (it) {
-                    in 0f..0.40f -> stringResource(R.string.auto_correction_threshold_mode_modest)
+                    in 0f..SettingsValues.MODEST_AUTO_CORRECTION_MAX -> stringResource(R.string.auto_correction_threshold_mode_modest)
                     in 0f..0.80f -> stringResource(R.string.auto_correction_threshold_mode_aggressive)
                     else -> stringResource(R.string.auto_correction_threshold_mode_very_aggressive)
                 }

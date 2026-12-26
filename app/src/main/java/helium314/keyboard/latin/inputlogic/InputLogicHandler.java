@@ -26,6 +26,7 @@ class InputLogicHandler implements Handler.Callback {
     private boolean mInBatchInput; // synchronized using {@link #mLock}.
 
     private static final int MSG_GET_SUGGESTED_WORDS = 1;
+    private static final int MSG_ASYNC_TYPING = 2;
 
     public InputLogicHandler(final LatinIME.UIHandler latinIMEHandler, final InputLogic inputLogic) {
         final HandlerThread handlerThread = new HandlerThread(
@@ -47,7 +48,7 @@ class InputLogicHandler implements Handler.Callback {
     // Called on the Non-UI handler thread by the Handler code.
     @Override
     public boolean handleMessage(final Message msg) {
-        if (msg.what == MSG_GET_SUGGESTED_WORDS)
+        if (msg.what == MSG_GET_SUGGESTED_WORDS || msg.what == MSG_ASYNC_TYPING)
             ((Runnable)msg.obj).run();
         return true;
     }
@@ -160,5 +161,12 @@ class InputLogicHandler implements Handler.Callback {
 
     public void getSuggestedWords(final Runnable callback) {
         mNonUIThreadHandler.obtainMessage(MSG_GET_SUGGESTED_WORDS, callback).sendToTarget();
+    }
+
+    // Don't queue a whole word's worth of obsolete prefixes behind one slow lookup.
+    // Synchronous commits and gestures use their own messages and must always run.
+    public void getLatestTypingSuggestions(final Runnable callback) {
+        mNonUIThreadHandler.removeMessages(MSG_ASYNC_TYPING);
+        mNonUIThreadHandler.obtainMessage(MSG_ASYNC_TYPING, callback).sendToTarget();
     }
 }

@@ -48,6 +48,7 @@ import java.util.Locale;
  */
 // Non-final for testing via mock library.
 public class SettingsValues {
+    public static final float MODEST_AUTO_CORRECTION_MAX = 0.40f;
     // From resources:
     public final SpacingAndPunctuations mSpacingAndPunctuations;
     public final long mDoubleSpacePeriodTimeout;
@@ -64,6 +65,8 @@ public class SettingsValues {
     public final boolean mInlineEmojiSearch;
     public final boolean mShowEmojiDescriptions;
     public final boolean mKeyPreviewPopupOn;
+    public final boolean mTypeOnPress;
+    public final boolean mSpaceOnPress;
     public final boolean mShowsVoiceInputKey;
     public final boolean mLanguageSwitchKeyToOtherImes;
     public final boolean mLanguageSwitchKeyToOtherSubtypes;
@@ -139,6 +142,7 @@ public class SettingsValues {
     public final EnumSet<KeyboardState.Mode> mAlphaAfterSpace = EnumSet.noneOf(KeyboardState.Mode.class);
     public final boolean mRemoveRedundantPopups;
     public final String mSpaceBarText;
+    public final boolean mShowSpaceBarLabel;
     public final float mFontSizeMultiplier;
     public final float mHintFontSizeMultiplier;
     public final float mFontSizeMultiplierEmoji;
@@ -168,6 +172,7 @@ public class SettingsValues {
     public final boolean mAutoCorrectEnabled;
     public final float mAutoCorrectionThreshold;
     public final int mScoreLimitForAutocorrect;
+    public final boolean mModestAutoCorrection;
     public final SettingsValuesForSuggestion mSettingsValuesForSuggestion;
     public final boolean mIsLocked;
 
@@ -227,6 +232,7 @@ public class SettingsValues {
                 && (mUrlDetectionEnabled || !InputTypeUtils.isUriOrEmailType(mInputAttributes.mInputType));
         mCenterSuggestionTextToEnter = prefs.getBoolean(Settings.PREF_CENTER_SUGGESTION_TEXT_TO_ENTER, Defaults.PREF_CENTER_SUGGESTION_TEXT_TO_ENTER);
         float autoCorrectConfidence = prefs.getFloat(Settings.PREF_AUTO_CORRECT_CONFIDENCE, Defaults.PREF_AUTO_CORRECT_CONFIDENCE);
+        mModestAutoCorrection = autoCorrectConfidence <= MODEST_AUTO_CORRECTION_MAX;
         // confidence -> threshold and score limit are just some formulas that give something similar to the old values, so that confidence can be in a nice 0-1 range
         mAutoCorrectionThreshold = mAutoCorrectEnabled
                 ? 0.5f - 0.5f * (float)Math.pow(autoCorrectConfidence, 0.33)
@@ -257,6 +263,10 @@ public class SettingsValues {
         mEnableEmojiAltPhysicalKey = prefs.getBoolean(Settings.PREF_ENABLE_EMOJI_ALT_PHYSICAL_KEY, Defaults.PREF_ENABLE_EMOJI_ALT_PHYSICAL_KEY);
         mEnableHardwareKeyboard = prefs.getBoolean(Settings.PREF_ENABLE_HARDWARE_KEYBOARD, Defaults.PREF_ENABLE_HARDWARE_KEYBOARD);
         mGestureInputEnabled = JniUtils.sHaveGestureLib && prefs.getBoolean(Settings.PREF_GESTURE_INPUT, Defaults.PREF_GESTURE_INPUT);
+        mTypeOnPress = !mGestureInputEnabled && mLocale.getLanguage().equals("en")
+                && mInputAttributes.mShouldShowSuggestions && mInputAttributes.mIsGeneralTextInput
+                && prefs.getBoolean(Settings.PREF_TYPE_ON_PRESS, Defaults.PREF_TYPE_ON_PRESS);
+        mSpaceOnPress = mTypeOnPress && prefs.getBoolean(Settings.PREF_SPACE_ON_PRESS, Defaults.PREF_SPACE_ON_PRESS);
         mGestureTrailEnabled = prefs.getBoolean(Settings.PREF_GESTURE_PREVIEW_TRAIL, Defaults.PREF_GESTURE_PREVIEW_TRAIL);
         mGestureFloatingPreviewTextEnabled = !mInputAttributes.mDisableGestureFloatingPreviewText
                 && prefs.getBoolean(Settings.PREF_GESTURE_FLOATING_PREVIEW_TEXT, Defaults.PREF_GESTURE_FLOATING_PREVIEW_TEXT);
@@ -334,6 +344,7 @@ public class SettingsValues {
         }
         mRemoveRedundantPopups = prefs.getBoolean(Settings.PREF_REMOVE_REDUNDANT_POPUPS, Defaults.PREF_REMOVE_REDUNDANT_POPUPS);
         mSpaceBarText = prefs.getString(Settings.PREF_SPACE_BAR_TEXT, Defaults.PREF_SPACE_BAR_TEXT);
+        mShowSpaceBarLabel = prefs.getBoolean(Settings.PREF_SHOW_SPACE_BAR_LABEL, !mSpaceBarText.isEmpty());
         mFontSizeMultiplier = prefs.getFloat(Settings.PREF_FONT_SCALE, Defaults.PREF_FONT_SCALE);
         mHintFontSizeMultiplier = mShowsHints ? prefs.getFloat(Settings.PREF_HINT_FONT_SCALE, Defaults.PREF_HINT_FONT_SCALE) : 1;
         mFontSizeMultiplierEmoji = prefs.getFloat(Settings.PREF_EMOJI_FONT_SCALE, Defaults.PREF_EMOJI_FONT_SCALE);

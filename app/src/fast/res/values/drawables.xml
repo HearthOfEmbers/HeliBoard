@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<resources>
+    <!-- Keep functional keys aligned with the letter and space key corners. -->
+    <item name="btn_keyboard_key_normal_functional_rounded_base_border" type="drawable">@drawable/btn_keyboard_key_normal_rounded_base_border</item>
+    <item name="btn_keyboard_key_pressed_functional_rounded_base_border" type="drawable">@drawable/btn_keyboard_key_pressed_rounded_base</item>
+</resources>

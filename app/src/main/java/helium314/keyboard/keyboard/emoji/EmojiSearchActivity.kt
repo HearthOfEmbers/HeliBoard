@@ -74,6 +74,7 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.lifecycleScope
 import helium314.keyboard.keyboard.Key
 import helium314.keyboard.keyboard.KeyboardElement
 import helium314.keyboard.keyboard.KeyboardLayoutSet
@@ -107,6 +108,11 @@ import helium314.keyboard.latin.utils.ResourceUtils
 import helium314.keyboard.latin.utils.SearchIcon
 import helium314.keyboard.latin.utils.prefs
 import kotlin.properties.Delegates
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 const val TAG = "emoji-search"
 
@@ -117,6 +123,7 @@ class EmojiSearchActivity : ComponentActivity() {
     private val colors = Settings.getValues().mColors
     private var imeOpened = false
     private var firstSearchDone = false
+    private var searchJob: Job? = null
     private var screenHeight by Delegates.notNull<Int>()
     private lateinit var hintLocales: LocaleList
     private lateinit var emojiPageKeyboardView: EmojiPageKeyboardView
@@ -214,8 +221,15 @@ class EmojiSearchActivity : ComponentActivity() {
                                     hintLocales = hintLocales,
                                     platformImeOptions = PlatformImeOptions(encodePrivateImeOptions(PrivateImeOptions(heightPx)))),
                                 keyboardActions = KeyboardActions(onDone = {
-                                    if (Settings.getValues().mAutoCorrectEnabled) pressedKey = firstKey
-                                    finish()
+                                    if (!Settings.getValues().mAutoCorrectEnabled) finish()
+                                    else lifecycleScope.launch {
+                                        val job = searchJob
+                                        job?.join()
+                                        if (job === searchJob && !isFinishing) {
+                                            pressedKey = firstKey
+                                            finish()
+                                        }
+                                    }
                                 }),
                                 singleLine = true,
                                 cursorBrush = SolidColor(textFieldColors.cursorColor)
@@ -268,6 +282,8 @@ class EmojiSearchActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        searchJob?.cancel()
+        searchJob = null
         Log.d(TAG, "search ending. Selected emoji: ${pressedKey?.let { getEmoji(it) }}. imeClosed: $imeClosed")
         val intent = Intent(EMOJI_SEARCH_DONE_ACTION).setPackage(packageName)
             .putExtra(IME_CLOSED_KEY, imeClosed)
@@ -337,26 +353,44 @@ class EmojiSearchActivity : ComponentActivity() {
 
     private fun search(text: String) {
         initDictionaryFacilitator(this)
-        if (dictionaryFacilitator == null) {
+        val dictionary = dictionaryFacilitator
+        if (dictionary == null) {
             cancel()
             return
         }
 
-        if (firstSearchDone && text == searchText) {
-            return
-        }
-
-        if (KeyboardSwitcher.getInstance().keyboard == null) {
-            /** Avoid crash in [SingleDictionaryFacilitator.getSuggestions] */
-            return
-        }
+        if (firstSearchDone && text == searchText) return
+        val inputKeyboard = KeyboardSwitcher.getInstance().keyboard ?: return
+        searchJob?.cancel()
+        searchText = text
+        firstSearchDone = true
 
         val keyboard = emojiPageKeyboardView.keyboard as DynamicGridKeyboard
         keyboard.removeAllKeys()
+        emojiPageKeyboardView.invalidateAllKeys()
         firstKey = null
         pressedKey = null
-        dictionaryFacilitator!!.getSuggestions(text.splitOnWhitespace()).filter { it.isEmoji }.forEach {
-            val emoji = getEmojiDefaultVersion(it.word)
+        searchJob = lifecycleScope.launch {
+            // Cancellation discards older results even if a native lookup has already started.
+            val matches = try {
+                withContext(searchDispatcher) {
+                    dictionary.getSuggestions(text.splitOnWhitespace(), inputKeyboard)
+                        .filter { it.isEmoji }.map { it.word }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Emoji search failed", e)
+                return@launch
+            }
+            if (dictionary === dictionaryFacilitator && !isFinishing) showResults(keyboard, matches)
+        }
+        if (imeVisible && !imeOpened) imeOpened = true
+    }
+
+    private fun showResults(keyboard: DynamicGridKeyboard, matches: List<String>) {
+        matches.forEach {
+            val emoji = getEmojiDefaultVersion(it)
             val popupSpec = getEmojiPopupSpec(emoji)
             val keyParams = Key.KeyParams(emoji, emoji.getCode(), if (popupSpec != null) EMOJI_HINT_LABEL else null, popupSpec,
                 Key.LABEL_FLAGS_FONT_NORMAL, keyboardParams)
@@ -366,14 +400,7 @@ class EmojiSearchActivity : ComponentActivity() {
             keyboard.addKeyLast(key)
             if (firstKey == null) firstKey = key
         }
-        emojiPageKeyboardView.invalidate()
-
-        searchText = text
-        firstSearchDone = true
-        if (imeVisible && !imeOpened) {
-            Log.d(TAG, "IME opened in search")
-            imeOpened = true
-        }
+        emojiPageKeyboardView.invalidateAllKeys()
     }
 
     private fun cancel() {
@@ -389,6 +416,7 @@ class EmojiSearchActivity : ComponentActivity() {
         const val EMOJI_KEY: String = "EMOJI"
         private const val PRIVATE_IME_OPTIONS_PREFIX: String = "helium314.keyboard.keyboard.emoji.search"
         private var dictionaryFacilitator: SingleDictionaryFacilitator? = null
+        private val searchDispatcher = Dispatchers.Default.limitedParallelism(1)
         private var searchText: String = ""
 
         fun decodePrivateImeOptions(editorInfo: EditorInfo?): PrivateImeOptions = PrivateImeOptions(

@@ -44,6 +44,8 @@ fun PreferencesScreen(
     val clipboardHistoryEnabled = prefs.getBoolean(Settings.PREF_ENABLE_CLIPBOARD_HISTORY, Defaults.PREF_ENABLE_CLIPBOARD_HISTORY)
     val items = listOf(
         R.string.settings_category_input,
+        Settings.PREF_TYPE_ON_PRESS,
+        if (prefs.getBoolean(Settings.PREF_TYPE_ON_PRESS, Defaults.PREF_TYPE_ON_PRESS)) Settings.PREF_SPACE_ON_PRESS else null,
         Settings.PREF_SHOW_HINTS,
         if (prefs.getBoolean(Settings.PREF_SHOW_HINTS, Defaults.PREF_SHOW_HINTS))
             Settings.PREF_POPUP_KEYS_HINT_ORDER else null,
@@ -92,6 +94,12 @@ fun PreferencesScreen(
 }
 
 fun createPreferencesSettings(context: Context) = listOf(
+    Setting(context, Settings.PREF_TYPE_ON_PRESS, R.string.type_on_press, R.string.type_on_press_summary) {
+        SwitchPreference(it, Defaults.PREF_TYPE_ON_PRESS)
+    },
+    Setting(context, Settings.PREF_SPACE_ON_PRESS, R.string.space_on_press, R.string.space_on_press_summary) {
+        SwitchPreference(it, Defaults.PREF_SPACE_ON_PRESS)
+    },
     Setting(context, Settings.PREF_SAVE_SUBTYPE_PER_APP, R.string.save_subtype_per_app) {
         SwitchPreference(it, Defaults.PREF_SAVE_SUBTYPE_PER_APP)
     },

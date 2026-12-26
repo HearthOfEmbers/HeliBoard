@@ -91,10 +91,11 @@ class Suggest(private val mDictionaryFacilitator: DictionaryFacilitator) {
 
         // add suggestions for the "extended word" at cursor
         // using a different iterator that also includes digits and maybe more
-        val extendedWord = textAtCursor?.getWordAtCursor(CompatBreakIterator.getWordInstance(keyboard.mId.locale))?.word
-        if (extendedWord != null && typedWordString.isNotEmpty() && extendedWord.length > typedWordString.length) {
+        val extendedWord = if (textAtCursor == null || typedWordString.isEmpty() ||
+            textAtCursor.text.length <= typedWordString.length) null
+        else textAtCursor.getWordAtCursor(CompatBreakIterator.getWordInstance(keyboard.mId.locale)).word.toString()
+        if (extendedWord != null && extendedWord.length > typedWordString.length) {
             // ideally we'd extendComposed data for better suggestions, but that's for later (if ever)
-            val extendedWord = textAtCursor.getWordAtCursor(CompatBreakIterator.getWordInstance(keyboard.mId.locale)).word.toString()
             val altSuggestions = mDictionaryFacilitator.getSuggestionResults(ComposedData.createForWord(extendedWord), ngramContext, keyboard,
                 settingsValuesForSuggestion, SESSION_ID_TYPING, inputStyleIfNotPrediction)
             val extendingPart = extendedWord.substring(0, extendedWord.length - typedWordString.length)
@@ -193,8 +194,20 @@ class Suggest(private val mDictionaryFacilitator: DictionaryFacilitator) {
         firstOccurrenceOfTypedWordInSuggestions: Int,
         typedWordInfo: SuggestedWordInfo?
     ): Pair<Boolean, Boolean> {
+        // Protect deliberately typed acronyms, even when a common word (AF -> OF)
+        // scores highly. Use the original input, before the keyboard applies shift.
+        val typed = wordComposer.typedWord
+        if (isEnglishAcronym(typed, mDictionaryFacilitator.mainLocale)) return false to false
+        // With modest correction, changing half of a two-letter English word is a poor
+        // bet. Keep alternatives tappable. Let shortcuts and swapped letters through.
+        if (typed.length == 2 && firstSuggestionInContainer?.word?.length == 2 &&
+            Settings.getValues().mModestAutoCorrection && mDictionaryFacilitator.mainLocale.language == "en" &&
+            typed.all { it in 'A'..'Z' || it in 'a'..'z' } &&
+            !firstSuggestionInContainer.isKindOf(SuggestedWordInfo.KIND_SHORTCUT) &&
+            !typed.reversed().equals(firstSuggestionInContainer.word, ignoreCase = true)) return false to false
+
         val consideredWord = typedWordString.dropLast(trailingSingleQuotesCount)
-        val firstAndTypedEmptyInfos by lazy { getEmptyWordSuggestions() }
+        val firstAndTypedEmptyInfos by lazy(LazyThreadSafetyMode.NONE) { getEmptyWordSuggestions() }
 
         val scoreLimit = Settings.getValues().mScoreLimitForAutocorrect
         // We allow auto-correction if whitelisting is not required or the word is whitelisted,
@@ -211,12 +224,13 @@ class Suggest(private val mDictionaryFacilitator: DictionaryFacilitator) {
                     )
             ) {
             allowsToBeAutoCorrected = true
+        } else if (firstSuggestionInContainer != null && typedWordString.isNotEmpty() && firstSuggestionInContainer.score > scoreLimit) {
+            allowsToBeAutoCorrected = true
         } else if (firstSuggestionInContainer != null && typedWordString.isNotEmpty()) {
             // maybe allow autocorrect, depending on scores and emptyWordSuggestions
             val first = firstAndTypedEmptyInfos.first
             val typed = firstAndTypedEmptyInfos.second
             allowsToBeAutoCorrected = when {
-                firstSuggestionInContainer.score > scoreLimit -> true // suggestion has good score, allow
                 first == null -> false // no autocorrect if first suggestion unknown in this ngram context
                 typed == null -> true // allow autocorrect if typed word not known in this ngram context, todo: this may be too aggressive
                 else -> first.score - typed.score > 20 // autocorrect if suggested word has clearly higher score for empty word suggestions
@@ -393,6 +407,10 @@ class Suggest(private val mDictionaryFacilitator: DictionaryFacilitator) {
     }
 
     companion object {
+        @JvmStatic
+        fun isEnglishAcronym(word: String, locale: Locale) =
+            word.length in 2..5 && locale.language == "en" && word.all { it in 'A'..'Z' }
+
         private val TAG: String = Suggest::class.java.simpleName
 
         // Session id for {@link #getSuggestedWords(WordComposer,String,ProximityInfo,boolean,int)}.

@@ -161,6 +161,7 @@ public class LatinIME extends InputMethodService implements
         private static final int ARG1_TRUE = 1;
 
         private int mDelayInMillisecondsToUpdateSuggestions;
+        private int mDelayInMillisecondsToResumeSuggestions;
         private int mDelayInMillisecondsToUpdateShiftState;
 
         public UIHandler(@NonNull final LatinIME ownerInstance) {
@@ -175,6 +176,8 @@ public class LatinIME extends InputMethodService implements
             final Resources res = latinIme.getResources();
             mDelayInMillisecondsToUpdateSuggestions = res.getInteger(
                     R.integer.config_delay_in_milliseconds_to_update_suggestions);
+            mDelayInMillisecondsToResumeSuggestions = res.getInteger(
+                    R.integer.config_delay_in_milliseconds_to_resume_suggestions);
             mDelayInMillisecondsToUpdateShiftState = res.getInteger(
                     R.integer.config_delay_in_milliseconds_to_update_shift_state);
         }
@@ -248,6 +251,7 @@ public class LatinIME extends InputMethodService implements
         }
 
         public void postUpdateSuggestionStrip(InputStyle inputStyle) {
+            removeMessages(MSG_UPDATE_SUGGESTION_STRIP);
             sendMessageDelayed(obtainMessage(MSG_UPDATE_SUGGESTION_STRIP, inputStyle.ordinal(),
                     0 /* ignored */), mDelayInMillisecondsToUpdateSuggestions);
         }
@@ -268,7 +272,7 @@ public class LatinIME extends InputMethodService implements
             final int message = MSG_RESUME_SUGGESTIONS;
             if (shouldDelay) {
                 sendMessageDelayed(obtainMessage(message),
-                        mDelayInMillisecondsToUpdateSuggestions);
+                        mDelayInMillisecondsToResumeSuggestions);
             } else {
                 sendMessage(obtainMessage(message));
             }

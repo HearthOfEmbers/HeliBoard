@@ -24,11 +24,13 @@ fun getTextWithAutoCorrectionIndicatorUnderline(context: Context?, text: String,
     return spannable
 }
 
-fun getTextWithSuggestionSpan(context: Context, pickedWord: String, suggestedWords: SuggestedWords, locale: Locale): CharSequence {
+fun getTextWithSuggestionSpan(pickedWord: String, suggestedWords: SuggestedWords,
+                              locale: Locale, appendSpace: Boolean): CharSequence {
+    val commitText = if (appendSpace) "$pickedWord " else pickedWord
     if (pickedWord.isEmpty() || suggestedWords.isEmpty()
         || suggestedWords.isPrediction || suggestedWords is PunctuationSuggestions
     ) {
-        return pickedWord
+        return commitText
     }
     val suggestionsList = mutableListOf<String>()
     for (i in suggestedWords.indices) {
@@ -43,8 +45,11 @@ fun getTextWithSuggestionSpan(context: Context, pickedWord: String, suggestedWor
             suggestionsList.add(info.word)
         }
     }
-    val suggestionSpan = SuggestionSpan(context, locale, suggestionsList.toTypedArray(), 0, null)
-    val spannable = SpannableString(pickedWord)
+    // Committed suggestions have no underline flags. The locale-only constructor
+    // avoids loading themed underline attributes every time a word is finished.
+    val suggestionSpan = SuggestionSpan(locale, suggestionsList.toTypedArray(), 0)
+    // The trailing space must stay outside the replaceable word span.
+    val spannable = SpannableString(commitText)
     spannable.setSpan(suggestionSpan, 0, pickedWord.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
     return spannable
 }

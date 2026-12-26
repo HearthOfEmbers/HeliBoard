@@ -186,6 +186,88 @@ class AsyncSuggestionsTest {
         assertEquals(listOf("he", "hel"), lookups)
     }
 
+    @Test fun `pending prefixes are coalesced before reaching a slow dictionary`() {
+        dictionary["he"] = listOf("her" to 650000)
+        dictionary["hel"] = listOf("help" to 650000)
+        dictionary["hell"] = listOf("hello" to 650000)
+        closeDictionary()
+        type("he")
+        runSuggestionStripUpdate()
+        assertLookupStarted()
+        type("l")
+        runSuggestionStripUpdate()
+        type("l")
+        runSuggestionStripUpdate()
+        assertEquals("hell", text)
+        openDictionary()
+        waitFor("latest suggestions") { "hello" in shownSuggestions }
+        assertEquals(listOf("he", "hell"), lookups)
+        assertFalse("help" in shownSuggestions)
+    }
+
+    @Test fun `fast space keeps literal text when lookup stalls and ignores its late result`() {
+        latinIME.prefs().edit { putBoolean(Settings.PREF_TYPE_ON_PRESS, true) }
+        assertTrue(Settings.getValues().mTypeOnPress)
+        dictionary["henlo"] = helloSuggestions
+        closeDictionary()
+        type("henlo")
+        runSuggestionStripUpdate()
+        assertLookupStarted()
+        type(" w")
+        assertEquals("henlo w", text)
+        openDictionary()
+        waitForLookupResult()
+        assertFalse("hello" in shownSuggestions)
+        assertEquals("henlo w", text)
+    }
+
+    @Test fun `fast space can still correct a word before deferred suggestions start`() {
+        latinIME.prefs().edit { putBoolean(Settings.PREF_TYPE_ON_PRESS, true) }
+        assertTrue(Settings.getValues().mTypeOnPress)
+        dictionary["henlo"] = helloSuggestions
+        type("henlo ")
+        assertEquals("hello ", text)
+        assertEquals(listOf("henlo"), lookups)
+    }
+
+    @Test fun `instant space commits the settled correction and separator in one edit`() {
+        latinIME.prefs().edit {
+            putBoolean(Settings.PREF_TYPE_ON_PRESS, true)
+            putBoolean(Settings.PREF_SPACE_ON_PRESS, true)
+        }
+        assertTrue(Settings.getValues().mSpaceOnPress)
+        dictionary["henlo"] = helloSuggestions
+        type("henlo")
+        runSuggestionStripUpdate()
+        waitFor("correction") { inputLogic.mSuggestedWords.willAutoCorrect }
+        latinIME.onEvent(Event.createSoftwareKeypressEvent(' '.code, 0, 300, 700, false))
+        assertEquals("hello ", text)
+        val committed = ShadowInputMethodService.commits.single() as android.text.Spanned
+        assertEquals(text, committed.toString())
+        val span = committed.getSpans(0, committed.length, android.text.style.SuggestionSpan::class.java).single()
+        assertEquals(0, committed.getSpanStart(span))
+        assertEquals(5, committed.getSpanEnd(span))
+        assertEquals(0, ShadowInputMethodService.lastCorrection?.offset)
+        assertEquals(text.length, inputLogic.mConnection.expectedSelectionEnd)
+        assertEquals(0, ShadowInputMethodService.batchEdit)
+        type("w")
+        assertEquals("hello w", text)
+    }
+
+    @Test fun `instant space follows type on touch and can be disabled independently`() {
+        latinIME.prefs().edit {
+            putBoolean(Settings.PREF_TYPE_ON_PRESS, false)
+            putBoolean(Settings.PREF_SPACE_ON_PRESS, true)
+        }
+        assertFalse(Settings.getValues().mSpaceOnPress)
+        latinIME.prefs().edit {
+            putBoolean(Settings.PREF_TYPE_ON_PRESS, true)
+            putBoolean(Settings.PREF_SPACE_ON_PRESS, false)
+        }
+        assertTrue(Settings.getValues().mTypeOnPress)
+        assertFalse(Settings.getValues().mSpaceOnPress)
+    }
+
     @Test fun `suggestions are dropped when the cursor moved`() {
         dictionary["hel"] = listOf("hello" to 650000, "help" to 620000)
         type("first ")

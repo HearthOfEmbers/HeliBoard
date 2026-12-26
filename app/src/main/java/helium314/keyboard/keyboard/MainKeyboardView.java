@@ -18,6 +18,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Paint.Align;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.util.AttributeSet;
 import android.view.ContextThemeWrapper;
 import android.view.LayoutInflater;
@@ -315,10 +316,16 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
                 keyboard, -getPaddingLeft(), -getPaddingTop() + getVerticalCorrection());
         PointerTracker.setKeyDetector(mKeyDetector);
         mPopupKeysKeyboardCache.clear();
+        if (Build.VERSION.SDK_INT >= 35) {
+            // A per-view hint while drawing keys, without changing the device refresh setting.
+            setRequestedFrameRate(Settings.getValues().mTypeOnPress
+                    ? View.REQUESTED_FRAME_RATE_CATEGORY_HIGH : View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT);
+        }
 
         mSpaceKey = keyboard.getKey(Constants.CODE_SPACE);
         final int keyHeight = keyboard.mMostCommonKeyHeight - keyboard.mVerticalGap;
-        mLanguageOnSpacebarTextSize = keyHeight * mLanguageOnSpacebarTextRatio;
+        mLanguageOnSpacebarTextSize = Math.min(keyHeight * mLanguageOnSpacebarTextRatio,
+                Math.min(keyHeight * 0.27f, 14 * getResources().getDisplayMetrics().density));
 
         if (AccessibilityUtils.Companion.getInstance().isAccessibilityEnabled()) {
             if (mAccessibilityDelegate == null) {
@@ -589,6 +596,7 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
         if (getKeyboard() == null) {
             return false;
         }
+        final boolean handled;
         if (mNonDistinctMultitouchHelper != null) {
             if (event.getPointerCount() > 1 && mTimerHandler.isInKeyRepeat()) {
                 // Key repeating timer will be canceled if 2 or popup keys are in action.
@@ -596,9 +604,15 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
             }
             // Non distinct multitouch screen support
             mNonDistinctMultitouchHelper.processMotionEvent(event, mKeyDetector);
-            return true;
+            handled = true;
+        } else {
+            handled = processMotionEvent(event);
         }
-        return processMotionEvent(event);
+        // This affects subsequent MOVE events. Let the editor see DOWN first.
+        if (handled && event.getActionMasked() == MotionEvent.ACTION_DOWN && Settings.getValues().mTypeOnPress) {
+            requestUnbufferedDispatch(event);
+        }
+        return handled;
     }
 
     public boolean processMotionEvent(final MotionEvent event) {
@@ -687,11 +701,11 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
         mLanguageOnSpacebarFormatType = languageOnSpacebarFormatType;
         mHasMultipleEnabledIMEsOrSubtypes = hasMultipleEnabledIMEsOrSubtypes;
         final ObjectAnimator animator = mLanguageOnSpacebarFadeoutAnimator;
-        if (animator == null) {
-            mLanguageOnSpacebarFormatType = LanguageOnSpacebarUtils.FORMAT_TYPE_NONE;
+        if (animator == null || languageOnSpacebarFormatType == LanguageOnSpacebarUtils.FORMAT_TYPE_NONE) {
+            if (animator != null && animator.isStarted()) animator.cancel();
+            mLanguageOnSpacebarAnimAlpha = mLanguageOnSpacebarFinalAlpha;
         } else {
-            if (subtypeChanged
-                    && languageOnSpacebarFormatType != LanguageOnSpacebarUtils.FORMAT_TYPE_NONE) {
+            if (subtypeChanged) {
                 setLanguageOnSpacebarAnimAlpha(Constants.Color.ALPHA_OPAQUE);
                 if (animator.isStarted()) {
                     animator.cancel();
@@ -720,7 +734,8 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
                 drawLanguageOnSpacebar(key, canvas, paint);
             }
             // Whether space key needs to show the "..." popup hint for special purposes
-            if (key.isLongPressEnabled() && mHasMultipleEnabledIMEsOrSubtypes && Settings.getValues().mSpaceForLangChange) {
+            if (Settings.getValues().mShowSpaceBarLabel && key.isLongPressEnabled()
+                    && mHasMultipleEnabledIMEsOrSubtypes && Settings.getValues().mSpaceForLangChange) {
                 drawKeyPopupHint(key, canvas, paint, params);
             }
         } else if (code == KeyCode.LANGUAGE_SWITCH) {
@@ -729,10 +744,10 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
     }
 
     private boolean fitsTextIntoWidth(final int width, final String text, final Paint paint) {
-        final int maxTextWidth = width - mLanguageOnSpacebarHorizontalMargin * 2;
+        final int maxTextWidth = Math.max(1, width - mLanguageOnSpacebarHorizontalMargin * 2);
         paint.setTextScaleX(1.0f);
         final float textWidth = TypefaceUtils.getStringWidth(text, paint);
-        if (textWidth < width) {
+        if (textWidth <= maxTextWidth) {
             return true;
         }
 
@@ -742,7 +757,7 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
         }
 
         paint.setTextScaleX(scaleX);
-        return TypefaceUtils.getStringWidth(text, paint) < maxTextWidth;
+        return true;
     }
 
     // Layout language name on spacebar.

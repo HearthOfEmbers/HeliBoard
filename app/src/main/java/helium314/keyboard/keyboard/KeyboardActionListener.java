@@ -11,6 +11,7 @@ import android.view.KeyEvent;
 import androidx.annotation.Nullable;
 import androidx.core.view.inputmethod.InputContentInfoCompat;
 
+import helium314.keyboard.event.Event;
 import helium314.keyboard.event.HapticEvent;
 import helium314.keyboard.keyboard.internal.LayoutDirective;
 import helium314.keyboard.latin.common.Constants;
@@ -64,6 +65,9 @@ public interface KeyboardActionListener {
      */
     // TODO: change this to send an Event object instead
     void onCodeInput(int primaryCode, int x, int y, boolean isKeyRepeat);
+
+    /** A letter or space on touch down, or a slide replacing this pointer's last letter. */
+    default boolean onTouchKey(Event event, @Nullable Event previous) { return false; }
 
     /**
      * Sends a string of characters to the listener.

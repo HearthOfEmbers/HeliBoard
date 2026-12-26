@@ -79,6 +79,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.TreeSet;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -86,6 +87,7 @@ import java.util.concurrent.TimeUnit;
  */
 public final class InputLogic {
     private static final String TAG = InputLogic.class.getSimpleName();
+    private static final long FAST_CORRECTION_WAIT_MS = 16;
     private static final char INLINE_EMOJI_SEARCH_MARKER = ':';
     private static final int[] EMPTY_CODE_POINTS = new int[0];
 
@@ -139,11 +141,13 @@ public final class InputLogic {
     public static final class AsyncSuggestionRequest {
         final String mTypedWord;
         final InputStyle mInputStyle;
+        @Nullable final String mEmojiQuery;
         final AsyncResultHolder<SuggestedWords> mHolder = new AsyncResultHolder<>("Suggest");
 
-        AsyncSuggestionRequest(final String typedWord, final InputStyle inputStyle) {
+        AsyncSuggestionRequest(final String typedWord, final InputStyle inputStyle, @Nullable String emojiQuery) {
             mTypedWord = typedWord;
             mInputStyle = inputStyle;
+            mEmojiQuery = emojiQuery;
         }
     }
 
@@ -510,7 +514,14 @@ public final class InputLogic {
      */
     public InputTransaction onCodeInput(SettingsValues settingsValues, @NonNull Event event,
             CapsMode keyboardCapsMode, LatinIME.UIHandler handler) {
-        showOrPostponePendingSuggestionUpdate(settingsValues, handler);
+        // Appending one letter to a simple composing word is exactly one editor operation.
+        // Do not wrap it in two more IPCs or publish suggestions for the obsolete prefix.
+        final boolean appendLetter = settingsValues.mTypeOnPress && event.isPlainLatinLetter()
+                && mSpaceState == SpaceState.NONE && mWordComposer.isComposingWord()
+                && mWordComposer.isPlainInput() && !mConnection.hasSelection()
+                && !settingsValues.isWordSeparator(event.getCodePoint());
+        if (appendLetter) cancelPendingSuggestionUpdate();
+        else showOrPostponePendingSuggestionUpdate(settingsValues, handler);
         mJustRevertedACommit = false;
 
         if (GestureDataGatheringKt.useBackgroundGathering && mConnection.hasSelection())
@@ -527,7 +538,19 @@ public final class InputLogic {
             mDeleteCount = 0;
         }
         mLastKeyTime = inputTransaction.getTimestamp();
-        mConnection.beginBatchEdit();
+        // A settled word plus a plain space is one replacement of the composing span.
+        // Keep the full batch for unresolved lookups, recorrections and multi-edit paths.
+        if (settingsValues.mSpaceOnPress && processedEvent.isPlainSpace()
+                && settingsValues.mAutoCorrectEnabled && mSpaceState == SpaceState.NONE
+                && settingsValues.mSpacingAndPunctuations.mCurrentLanguageHasSpaces
+                && mWordComposer.isComposingWord() && mWordComposer.isPlainInput()
+                && !mConnection.hasSelection() && !isInlineEmojiSearchAction()
+                && !handler.hasPendingUpdateSuggestions() && mDoubleSpacePeriodCountdownStart == 0) {
+            final SuggestedWordInfo choice = mWordComposer.getAutoCorrectionOrNull();
+            inputTransaction.setCommitSpaceWithWord(choice == null || choice.getWordToReplace() == null);
+        }
+        final boolean singleEdit = appendLetter || inputTransaction.getCommitSpaceWithWord();
+        if (!singleEdit) mConnection.beginBatchEdit();
         if (!mWordComposer.isComposingWord()) {
             // TODO: is this useful? It doesn't look like it should be done here, but rather after
             // a word is committed.
@@ -556,7 +579,7 @@ public final class InputLogic {
                 && processedEvent.getKeyCode() != KeyCode.ALPHA
                 && processedEvent.getKeyCode() != KeyCode.SYMBOL)
             mLastComposedWord.deactivate();
-        mConnection.endBatchEdit();
+        if (!singleEdit) mConnection.endBatchEdit();
         return inputTransaction;
     }
 
@@ -1107,9 +1130,9 @@ public final class InputLogic {
         // TODO: Cache the text after the cursor so we don't need to go to the InputConnection
         // each time. We are already doing this for getTextBeforeCursor().
                 (!settingsValues.mSpacingAndPunctuations.mCurrentLanguageHasSpaces
+                        || isCursorAtStartOrAfterSeparator(settingsValues)
                         || !mConnection.isCursorTouchingWord(settingsValues.mSpacingAndPunctuations,
-                                !mConnection.hasSlowInputConnection() /* checkTextAfter */)
-                        || isCursorAtStartOrAfterSeparator(settingsValues))) {
+                                !mConnection.hasSlowInputConnection() /* checkTextAfter */))) {
             // Reset entirely the composing state anyway, then start composing a new word unless
             // the character is a word connector. The idea here is, word connectors are not
             // separators and they should be treated as normal characters, except in the first
@@ -1149,6 +1172,24 @@ public final class InputLogic {
         inputTransaction.setRequiresUpdateSuggestions();
     }
 
+    // Only enter a letter early when we can edit it in the current composing span. Never
+    // issue a blind delete to correct a slide, especially after the editor moved the cursor.
+    public boolean canTypeOnPress(SettingsValues settings) {
+        return settings.mTypeOnPress && settings.needsToLookupSuggestions()
+                && mConnection.isCursorPositionKnown() && !mConnection.hasSelection()
+                && mWordComposer.isPlainInput() && !mInputLogicHandler.isInBatchInput()
+                && (mWordComposer.isComposingWord() || isCursorAtStartOrAfterSeparator(settings)
+                    || mSpaceState == SpaceState.PHANTOM);
+    }
+
+    public boolean replaceHeldLetter(Event previous, Event replacement) {
+        if (!mWordComposer.replaceLastLetter(previous, replacement)) return false;
+        mLatinIME.mHandler.cancelUpdateSuggestionStrip();
+        setComposingTextInternal(getTextWithUnderline(mWordComposer.getTypedWord()), 1);
+        mLatinIME.mHandler.postUpdateSuggestionStrip(InputStyle.TYPING);
+        return true;
+    }
+
     private boolean isCursorAtStartOrAfterSeparator(SettingsValues settingsValues) {
         var codePointBeforeCursor = mConnection.getCodePointBeforeCursor();
         return codePointBeforeCursor == Constants.NOT_A_CODE
@@ -1183,7 +1224,7 @@ public final class InputLogic {
             if (settingsValues.mAutoCorrectEnabled && ! isInlineEmojiSearchAction()) {
                 final String separator = shouldAvoidSendingCode ? LastComposedWord.NOT_A_SEPARATOR
                         : StringUtils.newSingleCodePointString(codePoint);
-                commitCurrentAutoCorrection(settingsValues, separator, handler);
+                commitCurrentAutoCorrection(settingsValues, separator, handler, inputTransaction.getCommitSpaceWithWord());
                 inputTransaction.setDidAutoCorrect();
             } else {
                 commitTyped(settingsValues, StringUtils.newSingleCodePointString(codePoint));
@@ -1214,7 +1255,7 @@ public final class InputLogic {
             insertAutomaticSpaceIfOptionsAndTextAllow(settingsValues);
         }
 
-        if (tryPerformDoubleSpacePeriod(event, inputTransaction)) {
+        if (!inputTransaction.getCommitSpaceWithWord() && tryPerformDoubleSpacePeriod(event, inputTransaction)) {
             mSpaceState = SpaceState.DOUBLE;
             inputTransaction.setRequiresUpdateSuggestions();
             StatsUtils.onDoubleSpacePeriod();
@@ -1231,7 +1272,7 @@ public final class InputLogic {
                 inputTransaction.setRequiresUpdateSuggestions();
             }
 
-            if (!shouldAvoidSendingCode) {
+            if (!shouldAvoidSendingCode && !inputTransaction.getCommitSpaceWithWord()) {
                 mConnection.commitCodePoint(codePoint);
             }
         } else {
@@ -1821,11 +1862,21 @@ public final class InputLogic {
     public void performUpdateSuggestionStripAsync(SettingsValues settingsValues, InputStyle inputStyle) {
         mPendingSuggestionRequest = null;
         final Keyboard keyboard = KeyboardSwitcher.getInstance().getKeyboard();
+        if (keyboard != null && settingsValues.needsToLookupSuggestions() && isInlineEmojiSearchAction()) {
+            // Snapshot editor state here. Dictionary work must never need a live connection.
+            final SingleDictionaryFacilitator dictionary = mEmojiDictionaryFacilitator;
+            final String query = getInlineEmojiSearchString();
+            if (dictionary == null || TextUtils.isEmpty(query)) {
+                showSuggestionsFromUpdate(settingsValues, SuggestedWords.getEmptyInstance());
+                return;
+            }
+            requestSuggestions(inputStyle, query, () -> searchForEmojiInline(
+                    dictionary, keyboard, query, SuggestedWords.NOT_A_SEQUENCE_NUMBER));
+            return;
+        }
         if (!settingsValues.needsToLookupSuggestions()
                 || (!mWordComposer.isComposingWord() && !settingsValues.mBigramPredictionEnabled)
-                || keyboard == null
-                || isInlineEmojiSearchAction()) {
-            // Either there is nothing to compute, or it's a rare case not worth implementing twice.
+                || keyboard == null) {
             performUpdateSuggestionStripSync(settingsValues, inputStyle);
             return;
         }
@@ -1837,14 +1888,18 @@ public final class InputLogic {
         final NgramContext ngramContext = getNgramContextFromNthPreviousWordForSuggestion(
                 settingsValues.mSpacingAndPunctuations, mWordComposer.isComposingWord() ? 2 : 1);
         final Suggest suggest = mSuggest;
-        final AsyncSuggestionRequest request = new AsyncSuggestionRequest(mWordComposer.getTypedWord(), inputStyle);
+        requestSuggestions(inputStyle, null, () -> suggest.getSuggestedWords(wordComposer, textAtCursor,
+                ngramContext, keyboard, settingsValues.mSettingsValuesForSuggestion, settingsValues.mAutoCorrectEnabled,
+                inputStyle, SuggestedWords.NOT_A_SEQUENCE_NUMBER));
+    }
+
+    private void requestSuggestions(InputStyle inputStyle, @Nullable String emojiQuery, Callable<SuggestedWords> lookup) {
+        final AsyncSuggestionRequest request = new AsyncSuggestionRequest(mWordComposer.getTypedWord(), inputStyle, emojiQuery);
         mPendingSuggestionRequest = request;
-        mInputLogicHandler.getSuggestedWords(() -> {
+        mInputLogicHandler.getLatestTypingSuggestions(() -> {
             SuggestedWords suggestedWords;
             try {
-                suggestedWords = suggest.getSuggestedWords(wordComposer, textAtCursor, ngramContext,
-                        keyboard, settingsValues.mSettingsValuesForSuggestion, settingsValues.mAutoCorrectEnabled,
-                        inputStyle, SuggestedWords.NOT_A_SEQUENCE_NUMBER);
+                suggestedWords = lookup.call();
             } catch (Exception e) {
                 // better go without suggestions than have the keyboard crash
                 Log.e(TAG, "Error fetching suggested words, using empty words instead", e);
@@ -1917,6 +1972,13 @@ public final class InputLogic {
             // the word changed without anyone telling us (should not happen)
             return false;
         }
+        if (request.mEmojiQuery != null) {
+            if (!isInlineEmojiSearchAction() || !request.mEmojiQuery.equals(getInlineEmojiSearchString())) return false;
+            // An empty emoji result must clear matches for older search terms.
+            showSuggestionsFromUpdate(settingsValues, suggestedWords);
+            return true;
+        }
+        if (isInlineEmojiSearchAction()) return false;
         // Show new suggestions if we have at least one. Otherwise keep the old
         // suggestions with the new typed word. Exception: if the length of the
         // typed word is <= 1 (after a deletion typically) we clear old suggestions.
@@ -1967,8 +2029,8 @@ public final class InputLogic {
 
         updateInlineEmojiSearch();
         if (isInlineEmojiSearchAction()) {
-            mInputLogicHandler.getSuggestedWords(() -> getSuggestedWords(InputStyle.TYPING,
-                SuggestedWords.NOT_A_SEQUENCE_NUMBER, this::doShowSuggestionsAndClearAutoCorrectionIndicator));
+            mIsAutoCorrectionIndicatorOn = false;
+            performUpdateSuggestionStripAsync(settingsValues, InputStyle.TYPING);
             return;
         }
 
@@ -2459,7 +2521,7 @@ public final class InputLogic {
         keyboardSwitcher.updateShiftState(getCurrentAutoCapsState(settingsValues), getCurrentRecapitalizeState());
 
         if (isInlineEmojiSearchAction()) {
-            searchForEmojiInline(SuggestedWords.NOT_A_SEQUENCE_NUMBER, mLatinIME::setSuggestions);
+            performUpdateSuggestionStripAsync(settingsValues, InputStyle.TYPING);
         }
     }
 
@@ -2497,14 +2559,18 @@ public final class InputLogic {
      * by this suggestion at commit time. When it's not confident enough, or when it has no
      * suggestions, or when the settings or environment does not allow for auto-correction, then
      * this method just commits the typed string.
-     * Note that if suggestions are currently being computed in the background, this method will
-     * block until the computation returns. This is necessary for consistency (it would be very
-     * strange if pressing space would commit a different word depending on how fast you press).
+     * Await the latest word only. Type on touch limits the extra wait on a slow dictionary,
+     * falling back to the literal text so later keystrokes cannot be blocked for 200 ms.
      *
      * @param settingsValues the current value of the settings.
      * @param separator the separator that's causing the commit to happen.
      */
     private void commitCurrentAutoCorrection(SettingsValues settingsValues, String separator, LatinIME.UIHandler handler) {
+        commitCurrentAutoCorrection(settingsValues, separator, handler, false);
+    }
+
+    private void commitCurrentAutoCorrection(SettingsValues settingsValues, String separator,
+            LatinIME.UIHandler handler, boolean appendSpace) {
         // Complete any pending suggestions query first
         if (handler.hasPendingUpdateSuggestions()) {
             // get it now, because cancelling the update also forgets about this request
@@ -2518,8 +2584,26 @@ public final class InputLogic {
             // for application-specified completions. As for recorrections, we never auto-correct,
             // so we don't come here either. Hence, the input style is necessarily
             // INPUT_STYLE_TYPING.
-            if (runningRequest != null && runningRequest.mInputStyle == InputStyle.TYPING
-                    && runningRequest.mTypedWord.equals(mWordComposer.getTypedWord())) {
+            final boolean currentRequest = runningRequest != null && runningRequest.mInputStyle == InputStyle.TYPING
+                    && runningRequest.mEmojiQuery == null && runningRequest.mTypedWord.equals(mWordComposer.getTypedWord());
+            if (settingsValues.mTypeOnPress && mWordComposer.isPlainInput()) {
+                // Never consult the dictionary to overwrite an explicit acronym. For a
+                // rapid space before the deferred lookup, start a snapshot now instead of
+                // letting a timed-out worker access live editor state after the next key.
+                final boolean ready;
+                if (Suggest.isEnglishAcronym(mWordComposer.getTypedWord(), settingsValues.mLocale)) {
+                    ready = false;
+                } else if (currentRequest) {
+                    ready = showSuggestionsOfRequest(runningRequest, settingsValues, FAST_CORRECTION_WAIT_MS);
+                } else {
+                    performUpdateSuggestionStripAsync(settingsValues, InputStyle.TYPING);
+                    ready = finishPendingSuggestionUpdate(settingsValues, FAST_CORRECTION_WAIT_MS);
+                }
+                if (!ready) {
+                    mWordComposer.setAutoCorrection(null);
+                    mSuggestedWords = SuggestedWords.getEmptyInstance();
+                }
+            } else if (currentRequest) {
                 // The suggestions we need are already being computed off the main thread, and the user
                 // was faster. Wait for the remaining time instead of computing them again, which would
                 // only start after the running computation is done.
@@ -2533,7 +2617,8 @@ public final class InputLogic {
         String typedWord = mWordComposer.getTypedWord();
         String stringToCommit = (autoCorrectionOrNull != null) ? autoCorrectionOrNull.getWord() : typedWord;
         boolean isBatchMode = mWordComposer.isBatchMode();
-        commitChosenWord(settingsValues, stringToCommit, autoCorrectionOrNull, LastComposedWord.COMMIT_TYPE_DECIDED_WORD, separator);
+        commitChosenWord(settingsValues, stringToCommit, autoCorrectionOrNull,
+                LastComposedWord.COMMIT_TYPE_DECIDED_WORD, separator, appendSpace);
         if (!typedWord.equals(stringToCommit)) {
             // This will make the correction flash for a short while as a visual clue
             // to the user that auto-correction happened. It has no other effect; in particular
@@ -2541,7 +2626,8 @@ public final class InputLogic {
             // the segment of text starting at the supplied index and running for the length
             // of the auto-correction flash. At this moment, the "typedWord" argument is
             // ignored by TextView.
-            mConnection.commitCorrection(new CorrectionInfo(mConnection.getExpectedSelectionEnd() - stringToCommit.length(),
+            mConnection.commitCorrection(new CorrectionInfo(mConnection.getExpectedSelectionEnd()
+                    - stringToCommit.length() - (appendSpace ? 1 : 0),
                     typedWord, stringToCommit));
             String prevWordsContext = (autoCorrectionOrNull != null)
                     ? autoCorrectionOrNull.getPrevWordsContext()
@@ -2564,6 +2650,11 @@ public final class InputLogic {
      */
     private void commitChosenWord(SettingsValues settingsValues, String chosenWord,
                                   @Nullable SuggestedWordInfo chosenWordInfo, int commitType, String separatorString) {
+        commitChosenWord(settingsValues, chosenWord, chosenWordInfo, commitType, separatorString, false);
+    }
+
+    private void commitChosenWord(SettingsValues settingsValues, String chosenWord,
+            @Nullable SuggestedWordInfo chosenWordInfo, int commitType, String separatorString, boolean appendSpace) {
         long startTimeMillis = 0;
         if (DebugFlags.DEBUG_ENABLED) {
             startTimeMillis = SystemClock.elapsedRealtime();
@@ -2571,8 +2662,8 @@ public final class InputLogic {
         }
         // essentially reverted https://github.com/lineageos/android_packages_inputmethods_LatinIME/commit/ee6de1466bc98e27bd414c9a7451f2aee3f9e721
         // can't find any drawback (performance, neither when setting nor when reading)
-        final CharSequence chosenWordWithSuggestions = getTextWithSuggestionSpan(mLatinIME, chosenWord,
-                mSuggestedWords, getDictionaryFacilitatorLocale());
+        final CharSequence chosenWordWithSuggestions = getTextWithSuggestionSpan(chosenWord,
+                mSuggestedWords, getDictionaryFacilitatorLocale(), appendSpace);
         if (DebugFlags.DEBUG_ENABLED) {
             long runTimeMillis = SystemClock.elapsedRealtime() - startTimeMillis;
             Log.d(TAG, "commitChosenWord() : " + runTimeMillis + " ms to run "
@@ -2596,7 +2687,7 @@ public final class InputLogic {
             // we want to replace more than just the composing span
             mConnection.replaceTextAtCursor(chosenWordInfo.getWordToReplace(), chosenWordWithSuggestions, 1);
         } else
-            mConnection.commitText(chosenWordWithSuggestions, 1);
+            mConnection.commitWord(chosenWordWithSuggestions);
 
         if (DebugFlags.DEBUG_ENABLED) {
             long runTimeMillis = SystemClock.elapsedRealtime() - startTimeMillis;
@@ -2687,7 +2778,8 @@ public final class InputLogic {
         }
         if (inputStyle != InputStyle.UPDATE_BATCH && inputStyle != InputStyle.TAIL_BATCH
                         && isInlineEmojiSearchAction()) {
-            searchForEmojiInline(sequenceNumber, callback);
+            callback.onGetSuggestedWords(searchForEmojiInline(
+                    mEmojiDictionaryFacilitator, keyboard, getInlineEmojiSearchString(), sequenceNumber));
             return;
         }
         final SettingsValues settingsValues = Settings.getValues();
@@ -2824,11 +2916,12 @@ public final class InputLogic {
     }
 
     private void enterInlineEmojiSearchIfNeeded(int codePoint, SettingsValues settingsValues) {
-        if (mEmojiDictionaryFacilitator == null || isInlineEmojiSearchAction()) {
+        if (mEmojiDictionaryFacilitator == null || mConnection.getCodePointBeforeCursor() != INLINE_EMOJI_SEARCH_MARKER
+                || isInlineEmojiSearchAction()) {
             return;
         }
 
-        if (isStartOfInlineEmojiSearch(codePoint, mConnection.getCodePointBeforeCursor(), mConnection.getCharBeforeBeforeCursor(),
+        if (isStartOfInlineEmojiSearch(codePoint, INLINE_EMOJI_SEARCH_MARKER, mConnection.getCharBeforeBeforeCursor(),
                                        settingsValues)) {
             if (mWordComposer.isBatchMode())
                 // when entering inline emoji search with glide typing, the action is not set when the word is added
@@ -2856,18 +2949,12 @@ public final class InputLogic {
         return internalAction != null && internalAction.getCode() == KeyCode.INLINE_EMOJI_SEARCH_DONE;
     }
 
-    private void searchForEmojiInline(int sequenceNumber, OnGetSuggestedWordsCallback callback) {
-        var input = getInlineEmojiSearchString();
-        if (StringUtils.isEmpty(input)) {
-            callback.onGetSuggestedWords(SuggestedWords.getEmptyInstance());
-            return;
-        }
+    private static SuggestedWords searchForEmojiInline(@Nullable SingleDictionaryFacilitator dictionary,
+            Keyboard keyboard, @Nullable String input, int sequenceNumber) {
+        if (dictionary == null || StringUtils.isEmpty(input)) return SuggestedWords.getEmptyInstance();
 
-        var suggestions = mEmojiDictionaryFacilitator.getSuggestions(StringUtilsKt.splitOnWhitespace(input));
-        if (suggestions.isEmpty()) {
-            callback.onGetSuggestedWords(SuggestedWords.getEmptyInstance());
-            return;
-        }
+        var suggestions = dictionary.getSuggestions(StringUtilsKt.splitOnWhitespace(input), keyboard);
+        if (suggestions.isEmpty()) return SuggestedWords.getEmptyInstance();
 
         var typedWordInfo = new SuggestedWordInfo(input, "", SuggestedWordInfo.MAX_SCORE, SuggestedWordInfo.KIND_TYPED,
                                  Dictionary.DICTIONARY_USER_TYPED, SuggestedWordInfo.NOT_AN_INDEX, SuggestedWordInfo.NOT_A_CONFIDENCE, null);
@@ -2879,8 +2966,8 @@ public final class InputLogic {
                 suggestedWordInfos.add(Suggest.useDefaultEmojiSkinTone(suggestion));
             }
         }
-        callback.onGetSuggestedWords(new SuggestedWords(suggestedWordInfos, suggestions.getRawSuggestions(), typedWordInfo,
-                                     false, false, false, InputStyle.TYPING, sequenceNumber));
+        return new SuggestedWords(suggestedWordInfos, suggestions.getRawSuggestions(), typedWordInfo,
+                false, false, false, InputStyle.TYPING, sequenceNumber);
     }
 
     private void deleteTextReplacedByEmoji() {
@@ -2960,6 +3047,9 @@ public final class InputLogic {
 
     private void closeEmojiDictionary() {
         if (mEmojiDictionaryFacilitator != null) {
+            if (mPendingSuggestionRequest != null && mPendingSuggestionRequest.mEmojiQuery != null) {
+                cancelPendingSuggestionUpdate();
+            }
             mEmojiDictionaryFacilitator.closeDictionaries();
             mEmojiDictionaryFacilitator = null;
         }

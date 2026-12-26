@@ -439,7 +439,7 @@ class SuggestTest {
             getSuggestedWords(false, "", CapsMode.AUTO_LOCKED).suggestedWordInfoList.map { it.word })
     }
 
-    @Test fun `no autocorrect if more than one uppercase character in typed word, but not all uppercase`() {
+    @Test fun `preserve mixed capitals and short English acronyms while correcting ordinary typos`() {
         enableAutocorrect(confidenceVeryAggressive)
         tapTypingSuggestions = suggestionResults(listOf(
             suggestion("but", 650000),
@@ -462,8 +462,33 @@ class SuggestTest {
         assertEquals(listOf("BUr", "but", "bit", "buy", "😢", "Butter"), result3.suggestedWordInfoList.map { it.word })
 
         val result4 = getSuggestedWords(false, "BUR", CapsMode.OFF)
-        assert(result4.willAutoCorrect)
-        assertEquals(listOf("BUR", "BUT", "BUR", "BIT", "BUY", "😢", "BUTTER"), result4.suggestedWordInfoList.map { it.word })
+        assert(!result4.willAutoCorrect)
+        assertEquals(listOf("BUR", "BUT", "BIT", "BUY", "😢", "BUTTER"), result4.suggestedWordInfoList.map { it.word })
+    }
+
+    @Test fun `AF is never silently replaced by OF or IF`() {
+        tapTypingSuggestions = suggestionResults(listOf(suggestion("of", 1900000), suggestion("if", 1630000)))
+        for (confidence in listOf(confidenceModest, confidenceVeryAggressive)) {
+            enableAutocorrect(confidence)
+            for (caps in listOf(CapsMode.OFF, CapsMode.MANUAL_LOCKED)) {
+                val result = getSuggestedWords(false, "AF", caps)
+                assertEquals(false, result.willAutoCorrect)
+                assertEquals("AF", result.typedWordInfo?.word)
+                assertEquals(listOf("OF", "IF"), result.suggestedWordInfoList.drop(1).map { it.word })
+            }
+        }
+    }
+
+    @Test fun `modest corrections keep short English abbreviations as typed`() {
+        enableAutocorrect(confidenceModest)
+        for (candidate in listOf("of", "if", "AF")) {
+            tapTypingSuggestions = suggestionResults(listOf(suggestion(candidate, 1_900_000)))
+            for (word in listOf("af", "Af")) {
+                val result = getSuggestedWords(false, word, CapsMode.OFF)
+                assertEquals(false, result.willAutoCorrect)
+                assertEquals(word, result.typedWordInfo?.word)
+            }
+        }
     }
 
     @Test fun `suggestions use manual caps modes`() {
@@ -658,7 +683,7 @@ class SuggestTest {
             suggestionsContainer.firstOrNull(), // todo: get from suggestions? mostly it's just removing the typed word, right?
             { firstSuggestionForEmpty to typedWordSuggestionForEmpty },
             true, // doesn't make sense otherwise
-            WordComposer.getComposerForTest(false),
+            WordComposer.getComposerForTest(false).apply { setTypedWordCacheForTests(word) },
             suggestionResults,
             firstOccurrenceOfTypedWordInSuggestions,
             typedWordFirstOccurrenceWordInfo

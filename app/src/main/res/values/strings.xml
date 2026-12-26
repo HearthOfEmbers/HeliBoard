@@ -34,6 +34,10 @@
     <string name="show_emoji_descriptions">Show emoji description on long press</string>
     <!-- Option to control whether or not to show a popup with a larger font on each key press. -->
     <string name="popup_on_keypress">Popup on keypress</string>
+    <string name="type_on_press">Type on touch</string>
+    <string name="type_on_press_summary">Enter English letters on contact. Slide to correct a letter before lifting. Turn off for long-press alternatives. Glide typing takes priority.</string>
+    <string name="space_on_press">Instant space</string>
+    <string name="space_on_press_summary">Insert spaces on contact. Turn off to swipe or long-press the space bar.</string>
     <!-- Option whether the keyboard can be hidden by swiping down on the toolbar -->
     <string name="toolbar_swipe_down_to_hide">Hide keyboard by swipe</string>
     <!-- Description for toolbar_swipe_down_to_hide -->
@@ -428,6 +432,8 @@
     <string name="prefs_emoji_skin_tone_neutral">Neutral</string>
     <!-- Title of the setting for customizing space bar text -->
     <string name="prefs_space_bar_text">Custom text on space bar</string>
+    <string name="show_space_bar_label">Show space bar label</string>
+    <string name="show_space_bar_label_summary">Display the current language or a custom label</string>
     <!-- Title of the setting for adding / removing custom font file -->
     <string name="custom_font">Set custom font from file</string>
     <!-- Title of the setting for adding / removing custom font file used only for emojis -->
@@ -733,6 +739,7 @@ New dictionary:
     <string name="theme_name_holo_white" tools:keep="@string/theme_name_holo_white">Holo White</string>
     <!-- Theme name for dark theme (based on old no-border dark) -->
     <string name="theme_name_dark" tools:keep="@string/theme_name_dark">Dark</string>
+    <string name="theme_name_slate" tools:keep="@string/theme_name_slate">Slate</string>
     <!-- Theme name for darker theme (based on old border dark), todo: re-consider that stupid name -->
     <string name="theme_name_darker" tools:keep="@string/theme_name_darker">Darker</string>
     <!-- Theme name for black theme (based on old amoled black) -->

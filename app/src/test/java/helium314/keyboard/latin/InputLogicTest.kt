@@ -46,6 +46,8 @@ import kotlin.streams.asSequence
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
 @Config(shadows = [
@@ -81,6 +83,65 @@ class InputLogicTest {
     init {
         ShadowLog.setupLogging()
         ShadowLog.stream = System.out
+    }
+
+    private fun touch(c: Char, x: Int = 300) =
+        Event.createSoftwareKeypressEvent(c.code, 0, x, 200, false)
+
+    @Test fun `sliding edits just the last live letter and its coordinates`() {
+        latinIME.prefs().edit { putBoolean(Settings.PREF_TYPE_ON_PRESS, true) }
+        setText("one ")
+        assertTrue(inputLogic.canTypeOnPress(settingsValues))
+        val first = touch('T')
+        val moved = touch('Y', 400)
+        latinIME.onEvent(first)
+        assertTrue(inputLogic.replaceHeldLetter(first, moved))
+        assertEquals("one Y", text)
+        assertFalse(inputLogic.replaceHeldLetter(first, touch('R')))
+        assertFalse(inputLogic.replaceHeldLetter(moved, touch('t')))
+        assertTrue(inputLogic.replaceHeldLetter(moved, first))
+        val second = touch('g')
+        latinIME.onEvent(second)
+        assertFalse(inputLogic.replaceHeldLetter(first, moved))
+        assertTrue(inputLogic.replaceHeldLetter(second, touch('h', 404)))
+        assertEquals("one Th", text)
+        assertEquals("Th", composingText)
+        assertEquals(2, composer.inputPointers.pointerSize)
+        assertEquals(404, composer.inputPointers.xCoordinates[1])
+        checkConnectionConsistency()
+    }
+
+    @Test fun `a new composition or selection invalidates a held key`() {
+        val original = touch('a')
+        latinIME.onEvent(original)
+        val replacement = touch('s')
+        setText("")
+        latinIME.onEvent(touch('a'))
+        assertFalse(inputLogic.replaceHeldLetter(original, replacement))
+        assertEquals("a", text)
+        val second = touch('a')
+        latinIME.onEvent(second)
+        composer.setCursorPositionWithinWord(1)
+        assertFalse(inputLogic.replaceHeldLetter(second, replacement))
+        assertEquals("aa", text)
+    }
+
+    @Test fun `type on touch respects opt out and restricted fields`() {
+        latinIME.prefs().edit { putBoolean(Settings.PREF_TYPE_ON_PRESS, false) }
+        setText("")
+        assertFalse(inputLogic.canTypeOnPress(settingsValues))
+        latinIME.prefs().edit { putBoolean(Settings.PREF_TYPE_ON_PRESS, true) }
+        for (type in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS, InputType.TYPE_TEXT_VARIATION_URI, InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)) {
+            setInputType(InputType.TYPE_CLASS_TEXT or type)
+            assertFalse(inputLogic.canTypeOnPress(settingsValues))
+        }
+    }
+
+    @Test fun `short cached suffixes straddle committed and composing text`() {
+        setText("sample text ")
+        chainInput("abc")
+        for (n in 0..20) assertEquals(text.takeLast(n), connection.getTextBeforeCursor(n, 0).toString())
     }
 
     @Test fun inputCode() {

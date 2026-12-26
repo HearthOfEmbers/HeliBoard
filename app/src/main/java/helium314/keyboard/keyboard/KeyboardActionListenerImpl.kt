@@ -8,6 +8,7 @@ import android.view.inputmethod.InputMethodSubtype
 import androidx.core.util.forEach
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
+import helium314.keyboard.accessibility.AccessibilityUtils
 import helium314.keyboard.compat.CompatBreakIterator
 import helium314.keyboard.event.Event
 import helium314.keyboard.event.HangulEventDecoder
@@ -101,6 +102,19 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
             return true
         }
         return false
+    }
+
+    override fun onTouchKey(event: Event, previous: Event?): Boolean {
+        if (metaState != 0 || AccessibilityUtils.instance.isTouchExplorationEnabled ||
+            !inputLogic.canTypeOnPress(settings.current)) return false
+        if (previous != null) return inputLogic.replaceHeldLetter(previous, event)
+        // This path is limited to a single pointer and a non-modifier. KeyboardState
+        // only consults caps/recapitalization here for modifiers or chording.
+        keyboardSwitcher.onPressKey(event.codePoint, 1, Constants.TextUtils.CAP_MODE_OFF, null)
+        latinIME.onEvent(event)
+        if (settings.current.mVibrateOn || settings.current.mSoundOn)
+            latinIME.hapticAndAudioFeedback(event.codePoint, 0, HapticEvent.KEY_PRESS)
+        return true
     }
 
     override fun onCodeInput(primaryCode: Int, x: Int, y: Int, isKeyRepeat: Boolean) {

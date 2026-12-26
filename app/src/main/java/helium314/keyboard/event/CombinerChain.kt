@@ -54,10 +54,22 @@ class CombinerChain(initialText: String, combiningSpec: String) {
     }
 
     private fun updateStateFeedback() {
+        if (mStateFeedback.isEmpty() && isPlainInput) return
         mStateFeedback.clear()
         for (i in mCombiners.indices.reversed()) {
             mStateFeedback.append(mCombiners[i].combiningStateFeedback)
         }
+    }
+
+    // With only the default combiner and no accent pending, a regular key cannot change
+    // feedback. Avoid copying the entire event history and constructing spans on every tap.
+    val isPlainInput: Boolean
+        get() = mCombiners.size == 1 && mCombiners[0].combiningStateFeedback.isEmpty()
+
+    fun replaceLastLetter(previous: Char, replacement: Char): Boolean {
+        if (!isPlainInput || mCombinedText.lastOrNull() != previous) return false
+        mCombinedText[mCombinedText.lastIndex] = replacement
+        return true
     }
 
     /**
@@ -68,6 +80,7 @@ class CombinerChain(initialText: String, combiningSpec: String) {
      * new event. However it may never be null.
      */
     fun processEvent(previousEvents: ArrayList<Event>?, newEvent: Event): Event {
+        if (!newEvent.isDead && isPlainInput) return newEvent
         val modifiablePreviousEvents = ArrayList(previousEvents!!)
         var event = newEvent
         for (combiner in mCombiners) {
@@ -112,6 +125,7 @@ class CombinerChain(initialText: String, combiningSpec: String) {
      */
     val composingWordWithCombiningFeedback: CharSequence
         get() {
+            if (mStateFeedback.isEmpty()) return mCombinedText.toString()
             val s = SpannableStringBuilder(mCombinedText)
             return s.append(mStateFeedback)
         }

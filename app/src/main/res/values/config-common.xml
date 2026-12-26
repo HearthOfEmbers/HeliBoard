@@ -70,7 +70,9 @@
     <!-- Common suggestion strip configuration. -->
     <integer name="config_suggestions_count_in_strip">3</integer>
     <fraction name="config_center_suggestion_percentile">36%</fraction>
-    <integer name="config_delay_in_milliseconds_to_update_suggestions">100</integer>
+    <!-- Start decoding within one high-refresh frame. Cursor settling has its own delay. -->
+    <integer name="config_delay_in_milliseconds_to_update_suggestions">8</integer>
+    <integer name="config_delay_in_milliseconds_to_resume_suggestions">100</integer>
 
     <!-- Common more suggestions configuration. -->
     <dimen name="config_more_suggestions_key_horizontal_padding">12dp</dimen>

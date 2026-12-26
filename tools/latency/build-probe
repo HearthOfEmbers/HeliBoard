@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+set -eu
+cd "$(dirname "$0")"
+mkdir -p build
+out=$(mktemp -d "$PWD/build/work.XXXXXX")
+mkdir -p "$out/classes"
+jar=${ANDROID_JAR:-"$ANDROID_HOME/platforms/android-37.0/android.jar"}
+aapt2 link --manifest AndroidManifest.xml -I "$jar" -o "$out/probe.apk"
+javac --release 8 -classpath "$jar" -d "$out/classes" ./*.java
+d8 --lib "$jar" --min-api 30 --output "$out" "$out"/classes/local/heliboard/probe/*.class
+(cd "$out" && zip -q probe.apk classes.dex)
+if [ ! -f build/test.p12 ]; then
+    keytool -genkeypair -keystore build/test.p12 -alias probe -keyalg RSA -keysize 2048 -validity 3650 -storepass android -dname "CN=Local typing probe"
+fi
+apksigner sign --ks build/test.p12 --ks-pass pass:android --out build/probe.apk "$out/probe.apk"

@@ -12,6 +12,7 @@ import android.content.Context;
 import android.inputmethodservice.InputMethodService;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
@@ -409,6 +410,16 @@ public final class RichInputConnection implements PrivateCommandPerformer {
      * @param newCursorPosition The new cursor position around the text.
      */
     public void commitText(final CharSequence text, final int newCursorPosition) {
+        commitText(text, newCursorPosition, false);
+    }
+
+    /** A generated suggestion span covers the entire word, never half a surrogate pair. */
+    public void commitWord(final CharSequence word) {
+        commitText(word, 1, true);
+    }
+
+    private void commitText(final CharSequence text, final int newCursorPosition, boolean wholeWord) {
+        if (mNestLevel == 0) mIC = mParent.getCurrentInputConnection();
         if (DEBUG_BATCH_NESTING) checkBatchEdit();
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug();
         if (DebugFlags.DEBUG_ENABLED)
@@ -422,29 +433,34 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         mComposingText.setLength(0);
         onComposingTextReplaced();
         if (isConnected()) {
-            mTempObjectForCommitText.clear();
-            mTempObjectForCommitText.append(text);
-            final CharacterStyle[] spans = mTempObjectForCommitText.getSpans(
-                    0, text.length(), CharacterStyle.class);
-            for (final CharacterStyle span : spans) {
-                final int spanStart = mTempObjectForCommitText.getSpanStart(span);
-                final int spanEnd = mTempObjectForCommitText.getSpanEnd(span);
-                final int spanFlags = mTempObjectForCommitText.getSpanFlags(span);
-                // We have to adjust the end of the span to include an additional character.
-                // This is to avoid splitting a unicode surrogate pair.
-                // See helium314.keyboard.latin.common.Constants.UnicodeSurrogate
-                // See https://b.corp.google.com/issues/19255233
-                if (0 < spanEnd && spanEnd < mTempObjectForCommitText.length()) {
-                    final char spanEndChar = mTempObjectForCommitText.charAt(spanEnd - 1);
-                    final char nextChar = mTempObjectForCommitText.charAt(spanEnd);
-                    if (UnicodeSurrogate.isLowSurrogate(spanEndChar)
-                            && UnicodeSurrogate.isHighSurrogate(nextChar)) {
-                        mTempObjectForCommitText.setSpan(span, spanStart, spanEnd + 1, spanFlags);
-                    }
+            final CharSequence outgoingText = wholeWord || text instanceof String ? text : fixSpanBoundaries(text);
+            mIC.commitText(outgoingText, newCursorPosition);
+        }
+    }
+
+    private CharSequence fixSpanBoundaries(final CharSequence text) {
+        mTempObjectForCommitText.clear();
+        mTempObjectForCommitText.append(text);
+        final CharacterStyle[] spans = mTempObjectForCommitText.getSpans(
+                0, text.length(), CharacterStyle.class);
+        for (final CharacterStyle span : spans) {
+            final int spanStart = mTempObjectForCommitText.getSpanStart(span);
+            final int spanEnd = mTempObjectForCommitText.getSpanEnd(span);
+            final int spanFlags = mTempObjectForCommitText.getSpanFlags(span);
+            // We have to adjust the end of the span to include an additional character.
+            // This is to avoid splitting a unicode surrogate pair.
+            // See helium314.keyboard.latin.common.Constants.UnicodeSurrogate
+            // See https://b.corp.google.com/issues/19255233
+            if (0 < spanEnd && spanEnd < mTempObjectForCommitText.length()) {
+                final char spanEndChar = mTempObjectForCommitText.charAt(spanEnd - 1);
+                final char nextChar = mTempObjectForCommitText.charAt(spanEnd);
+                if (UnicodeSurrogate.isLowSurrogate(spanEndChar)
+                        && UnicodeSurrogate.isHighSurrogate(nextChar)) {
+                    mTempObjectForCommitText.setSpan(span, spanStart, spanEnd + 1, spanFlags);
                 }
             }
-            mIC.commitText(mTempObjectForCommitText, newCursorPosition);
         }
+        return mTempObjectForCommitText;
     }
 
     @Nullable
@@ -504,9 +520,9 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         }
         // This never calls InputConnection#getCapsMode - in fact, it's a static method that
         // never blocks or initiates IPC.
-        // TODO: don't call #toString() here. Instead, all accesses to
-        //  mCommittedTextBeforeComposingText should be done on the main thread.
-        return CapsModeUtils.getCapsMode(mCommittedTextBeforeComposingText.toString(), inputType,
+        final CharSequence committed = Looper.myLooper() == Looper.getMainLooper()
+                ? mCommittedTextBeforeComposingText : mCommittedTextBeforeComposingText.toString();
+        return CapsModeUtils.getCapsMode(committed, inputType,
                 spacingAndPunctuations, hasSpaceBefore);
     }
 
@@ -537,6 +553,19 @@ public final class RichInputConnection implements PrivateCommandPerformer {
         // test for this explicitly)
         if (INVALID_CURSOR_POSITION != mExpectedSelStart
                 && (cachedLength >= n || cachedLength >= mExpectedSelStart)) {
+            // The IME thread owns both buffers. Copy only the requested suffix, never
+            // the entire history of a long chat message on each keystroke.
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                final int count = Math.min(n, cachedLength);
+                final int composing = mComposingText.length();
+                if (composing >= count) return mComposingText.substring(composing - count);
+                final int committed = mCommittedTextBeforeComposingText.length();
+                final int start = committed - (count - composing);
+                if (composing == 0) return mCommittedTextBeforeComposingText.substring(start);
+                return new StringBuilder(count)
+                        .append(mCommittedTextBeforeComposingText, start, committed)
+                        .append(mComposingText).toString();
+            }
             // We call #toString() here to create temporary objects.
             // In some situations, this method is called on a worker thread, and it's possible
             // the main thread touches the contents of mComposingText while this worker thread
@@ -814,6 +843,7 @@ public final class RichInputConnection implements PrivateCommandPerformer {
     // return whether the text was (probably) set correctly
     // unfortunately this is necessary in some cases
     public boolean setComposingText(final CharSequence text, final int newCursorPosition) {
+        if (mNestLevel == 0) mIC = mParent.getCurrentInputConnection();
         if (DEBUG_BATCH_NESTING) checkBatchEdit();
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug();
         mExpectedSelStart += text.length() - mComposingText.length();
